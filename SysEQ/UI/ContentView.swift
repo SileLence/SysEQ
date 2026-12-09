@@ -1,0 +1,304 @@
+import AppKit
+import SwiftUI
+
+struct ContentView: View {
+    @ObservedObject var store: EQStore
+
+    @State private var showingSavePresetSheet = false
+    @State private var newPresetName = ""
+    @State private var showingSettingsPopover = false
+
+    var body: some View {
+        VStack(spacing: 12) {
+            topToolbar
+            EQGraphView(store: store)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            BandInspectorBar(store: store)
+        }
+        .padding(16)
+        .background(Color(red: 0.055, green: 0.06, blue: 0.08))
+        .background(
+            WindowAccessor { window in
+                WindowCoordinator.shared.register(window)
+            }
+        )
+        .preferredColorScheme(.dark)
+        .sheet(isPresented: $showingSavePresetSheet) {
+            savePresetSheet
+        }
+    }
+
+    private var topToolbar: some View {
+        HStack(spacing: 10) {
+            // Brand + Live Engine Status Pill
+            HStack(spacing: 8) {
+                Text("SysEQ")
+                    .font(.system(size: 17, weight: .bold, design: .rounded))
+
+                Button {
+                    store.toggleAudioEngine()
+                } label: {
+                    HStack(spacing: 6) {
+                        Circle()
+                            .fill(statusColor)
+                            .frame(width: 8, height: 8)
+                        Text(store.audioEngine.status.displayText)
+                            .font(.caption.weight(.medium))
+                            .lineLimit(1)
+                    }
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4)
+                    .background(Color.white.opacity(0.06), in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .help(store.audioEngine.status.isRunning ? "Click to stop audio engine" : "Click to start audio engine")
+
+                if case .permissionRequired = store.audioEngine.status {
+                    Button("Grant Access") {
+                        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AudioCapture") {
+                            NSWorkspace.shared.open(url)
+                        }
+                    }
+                    .font(.caption)
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                }
+            }
+
+            Spacer(minLength: 8)
+
+            // Presets Menu
+            Menu {
+                ForEach(store.presets) { preset in
+                    Button {
+                        store.applyPreset(preset)
+                    } label: {
+                        if store.activePresetName == preset.name {
+                            Label(preset.name, systemImage: "checkmark")
+                        } else {
+                            Text(preset.name)
+                        }
+                    }
+                }
+
+                Divider()
+
+                Button("Save Current as Preset…") {
+                    newPresetName = store.activePresetName ?? ""
+                    showingSavePresetSheet = true
+                }
+
+                if let activeName = store.activePresetName,
+                   let activePreset = store.presets.first(where: { $0.name == activeName }) {
+                    Button("Delete \"\(activeName)\"", role: .destructive) {
+                        store.deletePreset(id: activePreset.id)
+                    }
+                }
+
+                Divider()
+
+                Button("Reset to Flat") {
+                    store.resetToFlat()
+                }
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: "slider.horizontal.below.square.filled.and.square")
+                        .font(.caption)
+                    Text(store.activePresetName ?? "Custom")
+                        .font(.caption.weight(.medium))
+                }
+            }
+            .menuStyle(.borderlessButton)
+            .padding(.horizontal, 9)
+            .padding(.vertical, 5)
+            .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 7))
+
+            // Output Device Picker
+            Picker("Output", selection: Binding(
+                get: { store.audioEngine.selectedOutputDeviceUID ?? "" },
+                set: { store.audioEngine.selectedOutputDeviceUID = $0.isEmpty ? nil : $0 }
+            )) {
+                Text("System Default").tag("")
+                ForEach(store.audioEngine.availableOutputDevices) { device in
+                    Text(device.name).tag(device.uid)
+                }
+            }
+            .labelsHidden()
+            .frame(maxWidth: 165)
+            .controlSize(.small)
+
+            // dB Scale Range
+            Picker("Scale", selection: $store.scaleRange) {
+                ForEach(EQScaleRange.allCases) { range in
+                    Text(range.displayName).tag(range)
+                }
+            }
+            .labelsHidden()
+            .frame(width: 82)
+            .controlSize(.small)
+            .help("Vertical dB display range")
+
+            // Real-Time Analyzer Toggle
+            Button {
+                store.analyzerEnabled.toggle()
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "waveform")
+                    Text("RTA")
+                }
+                .font(.caption.weight(.medium))
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .background(
+                    store.analyzerEnabled
+                        ? Color(red: 0.30, green: 0.72, blue: 0.96).opacity(0.20)
+                        : Color.white.opacity(0.06),
+                    in: RoundedRectangle(cornerRadius: 7)
+                )
+                .foregroundStyle(store.analyzerEnabled ? Color(red: 0.45, green: 0.84, blue: 1.0) : .secondary)
+            }
+            .buttonStyle(.plain)
+            .fixedSize()
+            .help("Toggle Pre/Post Real-Time Spectrum Analyzer")
+
+            // Global Preamp (0.1 dB steps)
+            PrecisionNumericControl(
+                title: "OUT",
+                value: store.configuration.preampDb,
+                range: EQConstraints.minPreampDb...EQConstraints.maxPreampDb,
+                step: 0.1,
+                formatter: EQPalette.formatGain,
+                parser: EQPalette.parseDecibelInput
+            ) { newPreamp in
+                store.configuration.preampDb = EQCoordinateSpace.roundToTenth(newPreamp)
+            }
+
+            // Global Bypass Button
+            Button {
+                store.isBypassed.toggle()
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: "power")
+                    Text(store.isBypassed ? "Bypassed" : "Active")
+                }
+                .font(.caption.weight(.semibold))
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(
+                    store.isBypassed
+                        ? Color.white.opacity(0.08)
+                        : Color(red: 0.95, green: 0.72, blue: 0.22).opacity(0.22),
+                    in: RoundedRectangle(cornerRadius: 7)
+                )
+                .foregroundStyle(store.isBypassed ? .secondary : Color(red: 1.0, green: 0.80, blue: 0.34))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 7)
+                        .strokeBorder(
+                            store.isBypassed
+                                ? Color.white.opacity(0.1)
+                                : Color(red: 1.0, green: 0.80, blue: 0.34).opacity(0.45),
+                            lineWidth: 1
+                        )
+                )
+            }
+            .buttonStyle(.plain)
+            .help("Toggle Global Bypass (Cmd+B)")
+
+            // Settings Popover
+            Button {
+                store.launchAtLogin.refresh()
+                showingSettingsPopover.toggle()
+            } label: {
+                Image(systemName: "gearshape")
+                    .font(.system(size: 13))
+                    .padding(6)
+                    .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 7))
+            }
+            .buttonStyle(.plain)
+            .popover(isPresented: $showingSettingsPopover, arrowEdge: .bottom) {
+                settingsPopover
+            }
+        }
+    }
+
+    private var settingsPopover: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("System Settings")
+                .font(.headline)
+
+            Toggle("Start audio engine on app launch", isOn: $store.autoStartEngine)
+
+            Toggle("Launch SysEQ at login", isOn: Binding(
+                get: { store.launchAtLogin.isEnabled },
+                set: { store.launchAtLogin.setEnabled($0) }
+            ))
+
+            if let error = store.launchAtLogin.lastError {
+                Text(error)
+                    .font(.caption)
+                    .foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Divider()
+
+            Button("Refresh Audio Devices") {
+                store.audioEngine.refreshOutputDevices()
+            }
+            .controlSize(.small)
+        }
+        .padding(16)
+        .frame(width: 270)
+    }
+
+    private var savePresetSheet: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Save EQ Preset")
+                .font(.headline)
+
+            TextField("Preset name (e.g. Studio Monitors)", text: $newPresetName)
+                .textFieldStyle(.roundedBorder)
+                .onSubmit {
+                    commitSavePreset()
+                }
+
+            HStack {
+                Spacer()
+                Button("Cancel") {
+                    showingSavePresetSheet = false
+                }
+                .keyboardShortcut(.cancelAction)
+
+                Button("Save") {
+                    commitSavePreset()
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(newPresetName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(20)
+        .frame(width: 340)
+    }
+
+    private func commitSavePreset() {
+        let trimmed = newPresetName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        store.saveCurrentAsPreset(name: trimmed)
+        showingSavePresetSheet = false
+    }
+
+    private var statusColor: Color {
+        switch store.audioEngine.status {
+        case .running: .green
+        case .starting: .yellow
+        case .stopped: .gray
+        case .permissionRequired, .error: .red
+        }
+    }
+}
+
+#Preview {
+    ContentView(store: EQStore(autoStartOnInit: false))
+        .frame(width: 1080, height: 600)
+}

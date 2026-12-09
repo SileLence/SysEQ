@@ -1,0 +1,613 @@
+import AppKit
+import Combine
+import CoreAudio
+import Foundation
+import os
+
+private let audioLog = Logger(subsystem: "com.syseq.app", category: "SystemAudioEngine")
+
+enum AudioEngineStatus: Equatable, Sendable {
+    case stopped
+    case starting
+    case running(deviceName: String, sampleRate: Double)
+    case permissionRequired(String)
+    case error(String)
+
+    var displayText: String {
+        switch self {
+        case .stopped:
+            return "Stopped"
+        case .starting:
+            return "Starting…"
+        case .running(let deviceName, let sampleRate):
+            return "\(deviceName) • \(Int(sampleRate)) Hz"
+        case .permissionRequired(let message):
+            return message
+        case .error(let message):
+            return message
+        }
+    }
+
+    var isRunning: Bool {
+        if case .running = self { return true }
+        return false
+    }
+}
+
+/// Real-time audio callback context (pure pre-allocated memory; no ARC or Swift allocations during I/O).
+private final class AudioRenderContext {
+    let processor: EQDSPProcessor
+    let spectrumAnalyzer: SpectrumAnalyzer
+    let tapStartBufferIndex: Int
+    let tapBufferCount: Int
+    let scratchCapacity: Int
+    let scratchLeft: UnsafeMutablePointer<Float>
+    let scratchRight: UnsafeMutablePointer<Float>
+
+    init(
+        processor: EQDSPProcessor,
+        spectrumAnalyzer: SpectrumAnalyzer,
+        tapStartBufferIndex: Int,
+        tapBufferCount: Int,
+        scratchCapacity: Int = 8192
+    ) {
+        self.processor = processor
+        self.spectrumAnalyzer = spectrumAnalyzer
+        self.tapStartBufferIndex = tapStartBufferIndex
+        self.tapBufferCount = tapBufferCount
+        self.scratchCapacity = scratchCapacity
+        self.scratchLeft = UnsafeMutablePointer<Float>.allocate(capacity: scratchCapacity)
+        self.scratchRight = UnsafeMutablePointer<Float>.allocate(capacity: scratchCapacity)
+        self.scratchLeft.initialize(repeating: 0, count: scratchCapacity)
+        self.scratchRight.initialize(repeating: 0, count: scratchCapacity)
+    }
+
+    deinit {
+        scratchLeft.deinitialize(count: scratchCapacity)
+        scratchRight.deinitialize(count: scratchCapacity)
+        scratchLeft.deallocate()
+        scratchRight.deallocate()
+    }
+
+    func handleIO(
+        inInputData: UnsafePointer<AudioBufferList>?,
+        outOutputData: UnsafeMutablePointer<AudioBufferList>?
+    ) -> OSStatus {
+        guard let outOutputData else { return noErr }
+        let outBuffers = UnsafeMutableAudioBufferListPointer(outOutputData)
+        guard !outBuffers.isEmpty else { return noErr }
+
+        for index in 0..<outBuffers.count {
+            if let data = outBuffers[index].mData {
+                memset(data, 0, Int(outBuffers[index].mDataByteSize))
+            }
+        }
+
+        guard let inInputData else { return noErr }
+        let inBuffers = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: inInputData))
+        guard tapStartBufferIndex < inBuffers.count else { return noErr }
+
+        let availableTapBuffers = min(tapBufferCount, inBuffers.count - tapStartBufferIndex)
+        guard availableTapBuffers > 0 else { return noErr }
+
+        let frameCount = computeFrameCount(inBuffers: inBuffers, outBuffers: outBuffers)
+        guard frameCount > 0 else { return noErr }
+
+        let framesToProcess = min(frameCount, scratchCapacity)
+        extractTapStereoInput(
+            from: inBuffers,
+            startIndex: tapStartBufferIndex,
+            bufferCount: availableTapBuffers,
+            left: scratchLeft,
+            right: scratchRight,
+            frameCount: framesToProcess
+        )
+
+        spectrumAnalyzer.pushPreAudio(
+            left: scratchLeft,
+            right: scratchRight,
+            frameCount: UInt32(framesToProcess)
+        )
+
+        processor.processStereo(
+            left: scratchLeft,
+            right: scratchRight,
+            frameCount: UInt32(framesToProcess)
+        )
+
+        spectrumAnalyzer.pushPostAudio(
+            left: scratchLeft,
+            right: scratchRight,
+            frameCount: UInt32(framesToProcess)
+        )
+
+        writeStereoOutput(
+            left: scratchLeft,
+            right: scratchRight,
+            frameCount: framesToProcess,
+            to: outBuffers
+        )
+
+        return noErr
+    }
+
+    private func computeFrameCount(
+        inBuffers: UnsafeMutableAudioBufferListPointer,
+        outBuffers: UnsafeMutableAudioBufferListPointer
+    ) -> Int {
+        let tapFirst = inBuffers[tapStartBufferIndex]
+        guard let firstOut = outBuffers.first,
+              tapFirst.mNumberChannels > 0,
+              firstOut.mNumberChannels > 0 else {
+            return 0
+        }
+        let inFrames = Int(tapFirst.mDataByteSize) / (MemoryLayout<Float>.size * Int(tapFirst.mNumberChannels))
+        let outFrames = Int(firstOut.mDataByteSize) / (MemoryLayout<Float>.size * Int(firstOut.mNumberChannels))
+        return min(inFrames, outFrames)
+    }
+
+    private func extractTapStereoInput(
+        from inBuffers: UnsafeMutableAudioBufferListPointer,
+        startIndex: Int,
+        bufferCount: Int,
+        left: UnsafeMutablePointer<Float>,
+        right: UnsafeMutablePointer<Float>,
+        frameCount: Int
+    ) {
+        let first = inBuffers[startIndex]
+        guard let firstData = first.mData?.assumingMemoryBound(to: Float.self) else {
+            memset(left, 0, frameCount * MemoryLayout<Float>.size)
+            memset(right, 0, frameCount * MemoryLayout<Float>.size)
+            return
+        }
+
+        if bufferCount == 1 && first.mNumberChannels >= 2 {
+            let channels = Int(first.mNumberChannels)
+            for i in 0..<frameCount {
+                let base = i * channels
+                left[i] = firstData[base]
+                right[i] = firstData[base + 1]
+            }
+        } else if bufferCount >= 2,
+                  let rightData = inBuffers[startIndex + 1].mData?.assumingMemoryBound(to: Float.self) {
+            memcpy(left, firstData, frameCount * MemoryLayout<Float>.size)
+            memcpy(right, rightData, frameCount * MemoryLayout<Float>.size)
+        } else {
+            memcpy(left, firstData, frameCount * MemoryLayout<Float>.size)
+            memcpy(right, firstData, frameCount * MemoryLayout<Float>.size)
+        }
+    }
+
+    private func writeStereoOutput(
+        left: UnsafeMutablePointer<Float>,
+        right: UnsafeMutablePointer<Float>,
+        frameCount: Int,
+        to outBuffers: UnsafeMutableAudioBufferListPointer
+    ) {
+        let first = outBuffers[0]
+        guard let firstData = first.mData?.assumingMemoryBound(to: Float.self) else { return }
+
+        if outBuffers.count == 1 && first.mNumberChannels >= 2 {
+            let channels = Int(first.mNumberChannels)
+            for i in 0..<frameCount {
+                let base = i * channels
+                firstData[base] = left[i]
+                firstData[base + 1] = right[i]
+            }
+        } else if outBuffers.count >= 2,
+                  let rightData = outBuffers[1].mData?.assumingMemoryBound(to: Float.self) {
+            memcpy(firstData, left, frameCount * MemoryLayout<Float>.size)
+            memcpy(rightData, right, frameCount * MemoryLayout<Float>.size)
+        } else if first.mNumberChannels == 1 {
+            for i in 0..<frameCount {
+                firstData[i] = 0.5 * (left[i] + right[i])
+            }
+        }
+    }
+}
+
+/// Serial-queue-isolated controller for Core Audio Process Tap + Aggregate Device resources.
+private final class CoreAudioTapPipeline: @unchecked Sendable {
+    private let dspProcessor: EQDSPProcessor
+    private let spectrumAnalyzer: SpectrumAnalyzer
+    private let controlQueue = DispatchQueue(label: "com.syseq.audio.control", qos: .userInitiated)
+    private let onStatusChange: @Sendable (AudioEngineStatus) -> Void
+    private let onDevicesChanged: @Sendable () -> Void
+
+    private var active = false
+    private var preferredOutputUID: String?
+
+    private var tapID: AudioObjectID = .unknown
+    private var aggregateDeviceID: AudioObjectID = .unknown
+    private var ioProcID: AudioDeviceIOProcID?
+    private var activeOutputDeviceID: AudioObjectID = .unknown
+    private var renderContext: AudioRenderContext?
+
+    private var systemDefaultListener: AudioObjectPropertyListenerBlock?
+    private var systemDevicesListener: AudioObjectPropertyListenerBlock?
+    private var deviceSampleRateListener: AudioObjectPropertyListenerBlock?
+    private var deviceAliveListener: AudioObjectPropertyListenerBlock?
+    private var pendingRebuildWorkItem: DispatchWorkItem?
+
+    init(
+        dspProcessor: EQDSPProcessor,
+        spectrumAnalyzer: SpectrumAnalyzer,
+        onStatusChange: @escaping @Sendable (AudioEngineStatus) -> Void,
+        onDevicesChanged: @escaping @Sendable () -> Void
+    ) {
+        self.dspProcessor = dspProcessor
+        self.spectrumAnalyzer = spectrumAnalyzer
+        self.onStatusChange = onStatusChange
+        self.onDevicesChanged = onDevicesChanged
+    }
+
+    func start(preferredOutputUID: String?) {
+        controlQueue.async { [weak self] in
+            guard let self else { return }
+            self.preferredOutputUID = preferredOutputUID
+            guard !self.active else { return }
+            self.active = true
+            self.installSystemListeners()
+            self.startPipeline()
+        }
+    }
+
+    func updatePreferredOutputUID(_ uid: String?) {
+        controlQueue.async { [weak self] in
+            guard let self else { return }
+            self.preferredOutputUID = uid
+            if self.active {
+                self.scheduleRebuildLocked()
+            }
+        }
+    }
+
+    func stop(synchronously: Bool = false) {
+        let block: () -> Void = { [weak self] in
+            guard let self else { return }
+            self.active = false
+            self.pendingRebuildWorkItem?.cancel()
+            self.pendingRebuildWorkItem = nil
+            self.removeSystemListeners()
+            self.teardownPipeline()
+            self.onStatusChange(.stopped)
+        }
+        if synchronously {
+            controlQueue.sync(execute: block)
+        } else {
+            controlQueue.async(execute: block)
+        }
+    }
+
+    private func scheduleRebuildLocked() {
+        pendingRebuildWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.active else { return }
+            self.teardownPipeline()
+            self.startPipeline()
+        }
+        pendingRebuildWorkItem = work
+        controlQueue.asyncAfter(deadline: .now() + 0.12, execute: work)
+    }
+
+    private func startPipeline() {
+        do {
+            let outputID = try resolveTargetOutputDeviceID()
+            guard outputID.readIsAlive() else {
+                throw CoreAudioError.noOutputDevice
+            }
+
+            let outputUID = try outputID.readCFStringProperty(selector: kAudioDevicePropertyDeviceUID)
+            let outputName = (try? outputID.readCFStringProperty(selector: kAudioObjectPropertyName)) ?? "Audio Output"
+            let hwInputBuffers = outputID.readStreamBufferChannels(scope: kAudioDevicePropertyScopeInput)
+
+            // 1. Create global stereo process tap (excluding SysEQ itself if registered).
+            var excludedProcesses: [AudioObjectID] = []
+            if let selfProcessID = CoreAudioDeviceDiscovery.currentProcessAudioObjectID() {
+                excludedProcesses.append(selfProcessID)
+            }
+            let tapDescription = CATapDescription(stereoGlobalTapButExcludeProcesses: excludedProcesses)
+            tapDescription.name = "SysEQ Global Tap"
+            tapDescription.uuid = UUID()
+            tapDescription.isPrivate = true
+            tapDescription.muteBehavior = .mutedWhenTapped
+
+            var createdTapID: AudioObjectID = .unknown
+            let tapStatus = AudioHardwareCreateProcessTap(tapDescription, &createdTapID)
+            guard tapStatus == noErr, createdTapID != .unknown else {
+                throw CoreAudioError.osStatus(tapStatus, "AudioHardwareCreateProcessTap failed")
+            }
+            self.tapID = createdTapID
+
+            let tapUID = try createdTapID.readCFStringProperty(selector: kAudioTapPropertyUID)
+            let tapFormat: AudioStreamBasicDescription = try createdTapID.readProperty(selector: kAudioTapPropertyFormat)
+            let tapIsNonInterleaved = (tapFormat.mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0
+            let expectedTapBuffers = tapIsNonInterleaved ? max(Int(tapFormat.mChannelsPerFrame), 1) : 1
+
+            // 2. Create private aggregate device combining the tap + target hardware output.
+            let aggregateUID = "com.syseq.aggregate.\(UUID().uuidString)"
+            let aggregateDescription: [String: Any] = [
+                kAudioAggregateDeviceNameKey: "SysEQ Aggregate",
+                kAudioAggregateDeviceUIDKey: aggregateUID,
+                kAudioAggregateDeviceMainSubDeviceKey: outputUID,
+                kAudioAggregateDeviceClockDeviceKey: outputUID,
+                kAudioAggregateDeviceIsPrivateKey: 1,
+                kAudioAggregateDeviceIsStackedKey: 0,
+                kAudioAggregateDeviceTapAutoStartKey: 0,
+                kAudioAggregateDeviceSubDeviceListKey: [
+                    [kAudioSubDeviceUIDKey: outputUID]
+                ],
+                kAudioAggregateDeviceTapListKey: [
+                    [
+                        kAudioSubTapUIDKey: tapUID,
+                        kAudioSubTapDriftCompensationKey: true
+                    ]
+                ]
+            ]
+
+            var createdAggregateID: AudioObjectID = .unknown
+            let aggStatus = AudioHardwareCreateAggregateDevice(aggregateDescription as CFDictionary, &createdAggregateID)
+            guard aggStatus == noErr, createdAggregateID != .unknown else {
+                teardownPipeline()
+                throw CoreAudioError.osStatus(aggStatus, "AudioHardwareCreateAggregateDevice failed")
+            }
+            self.aggregateDeviceID = createdAggregateID
+            self.activeOutputDeviceID = outputID
+
+            let sampleRate: Float64 = (try? createdAggregateID.readProperty(selector: kAudioDevicePropertyNominalSampleRate))
+                ?? (try? outputID.readProperty(selector: kAudioDevicePropertyNominalSampleRate))
+                ?? 48_000.0
+            let bufferFrameSize: UInt32 = (try? createdAggregateID.readProperty(selector: kAudioDevicePropertyBufferFrameSize)) ?? 512
+
+            dspProcessor.setSampleRate(sampleRate)
+            dspProcessor.reset()
+            spectrumAnalyzer.reset()
+
+            // Hardware subdevice input streams precede tap input streams in the aggregate AudioBufferList.
+            let aggInputBuffers = createdAggregateID.readStreamBufferChannels(scope: kAudioDevicePropertyScopeInput)
+            let aggOutputBuffers = createdAggregateID.readStreamBufferChannels(scope: kAudioDevicePropertyScopeOutput)
+            let tapStartBufferIndex: Int
+            if aggInputBuffers.count >= expectedTapBuffers {
+                tapStartBufferIndex = aggInputBuffers.count - expectedTapBuffers
+            } else {
+                tapStartBufferIndex = hwInputBuffers.count
+            }
+
+            audioLog.info(
+                "Pipeline ready on '\(outputName, privacy: .public)' sr=\(sampleRate) buf=\(bufferFrameSize) hwIn=\(hwInputBuffers.description, privacy: .public) aggIn=\(aggInputBuffers.description, privacy: .public) aggOut=\(aggOutputBuffers.description, privacy: .public) tapStart=\(tapStartBufferIndex) tapBufs=\(expectedTapBuffers)"
+            )
+
+            // 3. Create real-time render context and IOProc.
+            let scratchCapacity = max(Int(bufferFrameSize) * 4, 8192)
+            let context = AudioRenderContext(
+                processor: dspProcessor,
+                spectrumAnalyzer: spectrumAnalyzer,
+                tapStartBufferIndex: tapStartBufferIndex,
+                tapBufferCount: expectedTapBuffers,
+                scratchCapacity: scratchCapacity
+            )
+            self.renderContext = context
+
+            var newIOProcID: AudioDeviceIOProcID?
+            let ioStatus = AudioDeviceCreateIOProcIDWithBlock(
+                &newIOProcID,
+                createdAggregateID,
+                nil
+            ) { _, inInputData, _, outOutputData, _ in
+                _ = context.handleIO(inInputData: inInputData, outOutputData: outOutputData)
+            }
+            guard ioStatus == noErr, let newIOProcID else {
+                teardownPipeline()
+                throw CoreAudioError.osStatus(ioStatus, "AudioDeviceCreateIOProcIDWithBlock failed")
+            }
+            self.ioProcID = newIOProcID
+
+            // 4. Start audio I/O.
+            let startStatus = AudioDeviceStart(createdAggregateID, newIOProcID)
+            guard startStatus == noErr else {
+                teardownPipeline()
+                throw CoreAudioError.osStatus(startStatus, "AudioDeviceStart failed")
+            }
+
+            installDeviceListeners(deviceID: outputID)
+            onDevicesChanged()
+            onStatusChange(.running(deviceName: outputName, sampleRate: sampleRate))
+        } catch let error as CoreAudioError {
+            handleStartError(error)
+        } catch {
+            onStatusChange(.error(error.localizedDescription))
+        }
+    }
+
+    private func resolveTargetOutputDeviceID() throws -> AudioObjectID {
+        if let preferredOutputUID,
+           let explicitID = CoreAudioDeviceDiscovery.deviceID(forUID: preferredOutputUID) {
+            return explicitID
+        }
+        return try CoreAudioDeviceDiscovery.defaultOutputDeviceID()
+    }
+
+    private func handleStartError(_ error: CoreAudioError) {
+        if case .osStatus(let code, _) = error,
+           code == OSStatus(kAudioHardwareIllegalOperationError) || code == -66748 {
+            onStatusChange(.permissionRequired(
+                "Grant 'System Audio Recording Only' permission in System Settings → Privacy & Security."
+            ))
+        } else {
+            onStatusChange(.error(error.localizedDescription))
+        }
+    }
+
+    private func teardownPipeline() {
+        removeDeviceListeners()
+
+        if aggregateDeviceID != .unknown, let ioProcID {
+            AudioDeviceStop(aggregateDeviceID, ioProcID)
+            AudioDeviceDestroyIOProcID(aggregateDeviceID, ioProcID)
+        }
+        self.ioProcID = nil
+
+        if aggregateDeviceID != .unknown {
+            AudioHardwareDestroyAggregateDevice(aggregateDeviceID)
+            aggregateDeviceID = .unknown
+        }
+
+        if tapID != .unknown {
+            AudioHardwareDestroyProcessTap(tapID)
+            tapID = .unknown
+        }
+
+        renderContext = nil
+        activeOutputDeviceID = .unknown
+    }
+
+    // MARK: - CoreAudio Property Listeners
+
+    private func addListener(
+        on objectID: AudioObjectID,
+        selector: AudioObjectPropertySelector,
+        handler: @escaping AudioObjectPropertyListenerBlock
+    ) -> AudioObjectPropertyListenerBlock? {
+        var address = AudioObjectPropertyAddress(
+            mSelector: selector,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let status = AudioObjectAddPropertyListenerBlock(objectID, &address, controlQueue, handler)
+        return status == noErr ? handler : nil
+    }
+
+    private func removeListener(
+        _ listener: inout AudioObjectPropertyListenerBlock?,
+        on objectID: AudioObjectID,
+        selector: AudioObjectPropertySelector
+    ) {
+        guard let existing = listener else { return }
+        var address = AudioObjectPropertyAddress(
+            mSelector: selector,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        AudioObjectRemovePropertyListenerBlock(objectID, &address, controlQueue, existing)
+        listener = nil
+    }
+
+    private func installSystemListeners() {
+        removeSystemListeners()
+
+        systemDefaultListener = addListener(on: .system, selector: kAudioHardwarePropertyDefaultOutputDevice) { [weak self] _, _ in
+            guard let self, self.active, self.preferredOutputUID == nil else { return }
+            self.scheduleRebuildLocked()
+        }
+
+        systemDevicesListener = addListener(on: .system, selector: kAudioHardwarePropertyDevices) { [weak self] _, _ in
+            guard let self else { return }
+            self.onDevicesChanged()
+            if self.active,
+               let preferred = self.preferredOutputUID,
+               CoreAudioDeviceDiscovery.deviceID(forUID: preferred) != nil,
+               self.aggregateDeviceID == .unknown {
+                self.scheduleRebuildLocked()
+            }
+        }
+    }
+
+    private func removeSystemListeners() {
+        removeListener(&systemDefaultListener, on: .system, selector: kAudioHardwarePropertyDefaultOutputDevice)
+        removeListener(&systemDevicesListener, on: .system, selector: kAudioHardwarePropertyDevices)
+    }
+
+    private func installDeviceListeners(deviceID: AudioObjectID) {
+        removeDeviceListeners()
+        guard deviceID != .unknown else { return }
+
+        deviceSampleRateListener = addListener(on: deviceID, selector: kAudioDevicePropertyNominalSampleRate) { [weak self] _, _ in
+            guard let self, self.active else { return }
+            self.scheduleRebuildLocked()
+        }
+
+        deviceAliveListener = addListener(on: deviceID, selector: kAudioDevicePropertyDeviceIsAlive) { [weak self] _, _ in
+            guard let self, self.active else { return }
+            self.scheduleRebuildLocked()
+        }
+    }
+
+    private func removeDeviceListeners() {
+        guard activeOutputDeviceID != .unknown else { return }
+        removeListener(&deviceSampleRateListener, on: activeOutputDeviceID, selector: kAudioDevicePropertyNominalSampleRate)
+        removeListener(&deviceAliveListener, on: activeOutputDeviceID, selector: kAudioDevicePropertyDeviceIsAlive)
+    }
+}
+
+/// Main-actor UI facade around `CoreAudioTapPipeline`.
+@MainActor
+final class SystemAudioEngine: ObservableObject {
+    @Published private(set) var status: AudioEngineStatus = .stopped
+    @Published private(set) var availableOutputDevices: [AudioOutputDeviceInfo] = []
+    @Published var selectedOutputDeviceUID: String? {
+        didSet {
+            guard selectedOutputDeviceUID != oldValue else { return }
+            pipeline.updatePreferredOutputUID(selectedOutputDeviceUID)
+        }
+    }
+
+    let dspProcessor: EQDSPProcessor
+    let spectrumAnalyzer: SpectrumAnalyzer
+    private var pipeline: CoreAudioTapPipeline!
+    private var terminationObserver: NSObjectProtocol?
+
+    init(
+        dspProcessor: EQDSPProcessor = EQDSPProcessor(),
+        spectrumAnalyzer: SpectrumAnalyzer = SpectrumAnalyzer()
+    ) {
+        self.dspProcessor = dspProcessor
+        self.spectrumAnalyzer = spectrumAnalyzer
+        self.pipeline = CoreAudioTapPipeline(
+            dspProcessor: dspProcessor,
+            spectrumAnalyzer: spectrumAnalyzer,
+            onStatusChange: { [weak self] newStatus in
+                Task { @MainActor [weak self] in
+                    self?.status = newStatus
+                }
+            },
+            onDevicesChanged: { [weak self] in
+                Task { @MainActor [weak self] in
+                    self?.refreshOutputDevices()
+                }
+            }
+        )
+        refreshOutputDevices()
+
+        let pipelineRef = self.pipeline!
+        terminationObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.willTerminateNotification,
+            object: nil,
+            queue: nil
+        ) { _ in
+            pipelineRef.stop(synchronously: true)
+        }
+    }
+
+    deinit {
+        if let terminationObserver {
+            NotificationCenter.default.removeObserver(terminationObserver)
+        }
+    }
+
+    func refreshOutputDevices() {
+        availableOutputDevices = CoreAudioDeviceDiscovery.listOutputDevices()
+    }
+
+    func applyConfiguration(_ configuration: EQConfiguration) {
+        dspProcessor.apply(configuration)
+    }
+
+    func start() {
+        status = .starting
+        pipeline.start(preferredOutputUID: selectedOutputDeviceUID)
+    }
+
+    func stop() {
+        pipeline.stop(synchronously: false)
+    }
+}
