@@ -19,7 +19,6 @@ typedef enum {
     SYSEQ_FILTER_LOW_CUT = 3,
     SYSEQ_FILTER_HIGH_CUT = 4,
     SYSEQ_FILTER_NOTCH = 5,
-    SYSEQ_FILTER_BAND_PASS = 6,
     SYSEQ_FILTER_TILT_SHELF = 7
 } SysEQFilterType;
 

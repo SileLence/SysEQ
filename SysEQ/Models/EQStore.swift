@@ -23,6 +23,12 @@ final class EQStore: ObservableObject {
             schedulePersist()
         }
     }
+    @Published var isAlwaysOnTop: Bool {
+        didSet {
+            WindowCoordinator.shared.setAlwaysOnTop(isAlwaysOnTop)
+            schedulePersist()
+        }
+    }
     @Published private(set) var presets: [EQPreset]
     @Published private(set) var activePresetName: String?
 
@@ -59,10 +65,12 @@ final class EQStore: ObservableObject {
         self.scaleRange = savedState?.scaleRange ?? .db12
         self.autoStartEngine = savedState?.autoStartEngine ?? true
         self.analyzerEnabled = savedState?.analyzerEnabled ?? true
+        self.isAlwaysOnTop = savedState?.isAlwaysOnTop ?? false
         self.selectedBandID = initialConfig.bands.first?.id
         self.activePresetName = loadedPresets.first(where: { $0.configuration == initialConfig })?.name
 
         engine.spectrumAnalyzer.setEnabled(self.analyzerEnabled)
+        WindowCoordinator.shared.setAlwaysOnTop(self.isAlwaysOnTop)
 
         if let savedDeviceUID = savedState?.selectedOutputDeviceUID {
             engine.selectedOutputDeviceUID = savedDeviceUID
@@ -211,7 +219,8 @@ final class EQStore: ObservableObject {
             scaleRange: scaleRange,
             selectedOutputDeviceUID: audioEngine.selectedOutputDeviceUID,
             autoStartEngine: autoStartEngine,
-            analyzerEnabled: analyzerEnabled
+            analyzerEnabled: analyzerEnabled,
+            isAlwaysOnTop: isAlwaysOnTop
         )
         let persistenceRef = persistence
         let work = DispatchWorkItem {

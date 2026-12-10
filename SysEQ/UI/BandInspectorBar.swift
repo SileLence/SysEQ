@@ -27,9 +27,10 @@ struct BandInspectorBar: View {
         HStack {
             Image(systemName: "hand.tap")
                 .foregroundStyle(.secondary)
-            Text("Double-click the graph to add a band • Click a node to edit • Scroll wheel adjusts Q • Hold Shift for fine control")
+            Text("Double-click to add a band • Hover a node + scroll for Q / Slope • Hover numbers + scroll for whole steps • Shift for fine control")
                 .font(.caption)
                 .foregroundStyle(.secondary)
+                .lineLimit(1)
             Spacer()
             Button {
                 store.addBand(frequencyHz: 1000.0, gainDb: 0.0)
@@ -65,14 +66,15 @@ struct BandInspectorBar: View {
                 .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 7))
             }
             .buttonStyle(.plain)
-            .help(band.enabled ? "Bypass Band" : "Enable Band")
+            .quickTooltip(band.enabled ? "Bypass Band" : "Enable Band")
 
             // Filter Type
-            Picker("Type", selection: bandBinding(band, keyPath: \.type, onUpdate: { updated in
-                if !updated.type.supportsGain {
-                    updated.gainDb = 0.0
+            Picker("Type", selection: Binding(
+                get: { band.type },
+                set: { newType in
+                    store.updateBand(band.withFilterType(newType))
                 }
-            })) {
+            )) {
                 ForEach(EQFilterType.allCases) { type in
                     Text(type.displayName).tag(type)
                 }
@@ -108,7 +110,8 @@ struct BandInspectorBar: View {
                 title: "FREQ",
                 value: band.frequencyHz,
                 range: EQConstraints.minFrequencyHz...EQConstraints.maxFrequencyHz,
-                step: band.frequencyHz < 100 ? 0.5 : (band.frequencyHz < 1000 ? 1.0 : 10.0),
+                step: band.frequencyHz < 100 ? 0.1 : (band.frequencyHz < 1000 ? 0.5 : 10.0),
+                scrollStep: band.frequencyHz < 1000 ? 1.0 : 10.0,
                 formatter: EQPalette.formatFrequency,
                 parser: EQPalette.parseFrequencyInput
             ) { newFreq in
@@ -117,13 +120,14 @@ struct BandInspectorBar: View {
                 store.updateBand(updated)
             }
 
-            // Gain Precision Field (0.1 dB steps)
+            // Gain Precision Field (0.1 dB buttons, 1.0 dB scroll)
             if band.type.supportsGain {
                 PrecisionNumericControl(
                     title: "GAIN",
                     value: band.gainDb,
                     range: EQConstraints.minGainDb...EQConstraints.maxGainDb,
                     step: 0.1,
+                    scrollStep: 1.0,
                     formatter: EQPalette.formatGain,
                     parser: EQPalette.parseDecibelInput
                 ) { newGain in
@@ -131,20 +135,37 @@ struct BandInspectorBar: View {
                     updated.gainDb = EQCoordinateSpace.roundToTenth(newGain)
                     store.updateBand(updated)
                 }
+            } else if band.type.isPassFilter && band.supportsQ {
+                PrecisionNumericControl(
+                    title: "GAIN",
+                    value: EQCoordinateSpace.roundToTenth(band.passResonanceDb),
+                    range: EQConstraints.minGainDb...EQConstraints.maxGainDb,
+                    step: 0.1,
+                    scrollStep: 1.0,
+                    formatter: EQPalette.formatGain,
+                    parser: EQPalette.parseDecibelInput
+                ) { newResonanceDb in
+                    var updated = band
+                    updated.q = EQBand.passQ(forResonanceDb: EQCoordinateSpace.roundToTenth(newResonanceDb))
+                    store.updateBand(updated)
+                }
             }
 
-            // Q Precision Field
-            PrecisionNumericControl(
-                title: "Q",
-                value: band.q,
-                range: EQConstraints.minQ...EQConstraints.maxQ,
-                step: band.q < 1.0 ? 0.05 : 0.1,
-                formatter: EQPalette.formatQ,
-                parser: EQPalette.parseDecibelInput
-            ) { newQ in
-                var updated = band
-                updated.q = newQ
-                store.updateBand(updated)
+            // Q Precision Field (hidden on 6 dB/oct 1st-order High/Low Pass)
+            if band.supportsQ {
+                PrecisionNumericControl(
+                    title: "Q",
+                    value: band.q,
+                    range: EQConstraints.minQ...EQConstraints.maxQ,
+                    step: 0.1,
+                    scrollStep: band.q < 1.0 ? 0.1 : 1.0,
+                    formatter: EQPalette.formatQ,
+                    parser: EQPalette.parseDecibelInput
+                ) { newQ in
+                    var updated = band
+                    updated.q = newQ
+                    store.updateBand(updated)
+                }
             }
 
             Spacer(minLength: 0)
@@ -156,39 +177,40 @@ struct BandInspectorBar: View {
                     .foregroundStyle(.secondary)
             }
             .buttonStyle(.borderless)
-            .help("Delete Band")
+            .quickTooltip("Delete Band")
         }
     }
 
     private func bandBinding<Value>(
         _ band: EQBand,
-        keyPath: WritableKeyPath<EQBand, Value>,
-        onUpdate: ((inout EQBand) -> Void)? = nil
+        keyPath: WritableKeyPath<EQBand, Value>
     ) -> Binding<Value> {
         Binding(
             get: { band[keyPath: keyPath] },
             set: { newValue in
                 var updated = band
                 updated[keyPath: keyPath] = newValue
-                onUpdate?(&updated)
                 store.updateBand(updated)
             }
         )
     }
 }
 
-/// Reusable precision numeric control supporting -/+ fine steps and click-to-type exact numbers.
+/// Reusable precision numeric control supporting fine -/+ buttons, whole-unit hover scroll,
+/// click-to-type exact numbers, and automatic edit cancellation on external value changes.
 struct PrecisionNumericControl: View {
     let title: String
     let value: Double
     let range: ClosedRange<Double>
     let step: Double
+    let scrollStep: Double
     let formatter: (Double) -> String
     let parser: (String) -> Double?
     let onCommit: (Double) -> Void
 
     @State private var isEditing = false
     @State private var draftText = ""
+    @State private var scrollAccumulator = DiscreteScrollAccumulator()
     @FocusState private var fieldFocused: Bool
 
     var body: some View {
@@ -210,8 +232,11 @@ struct PrecisionNumericControl: View {
                     .background(Color.black.opacity(0.4), in: RoundedRectangle(cornerRadius: 5))
                     .focused($fieldFocused)
                     .onSubmit { commitDraft() }
+                    .onExitCommand { cancelEditing() }
                     .onChange(of: fieldFocused) { _, focused in
-                        if !focused { commitDraft() }
+                        if !focused && isEditing {
+                            commitDraft()
+                        }
                     }
             } else {
                 Text(formatter(value))
@@ -228,16 +253,39 @@ struct PrecisionNumericControl: View {
                             fieldFocused = true
                         }
                     }
-                    .help("Click to enter an exact number")
+                    .quickTooltip("Click to type • Scroll wheel for whole-unit steps")
             }
 
             stepButton(systemName: "plus", delta: step)
         }
         .fixedSize()
+        .onChange(of: value) { _, _ in
+            // If value changed externally (e.g. node dragged/scrolled on graph), cancel text editing immediately.
+            if isEditing {
+                cancelEditing()
+            }
+        }
+        .onHoverScroll(onHoverChange: { hovering in
+            if !hovering {
+                scrollAccumulator.reset()
+            }
+        }) { event in
+            let ticks = scrollAccumulator.consume(event)
+            guard ticks != 0 else { return }
+            if isEditing {
+                cancelEditing()
+            }
+            let deltaUnit = event.modifierFlags.contains(.shift) ? step : scrollStep
+            let nextValue = (value + Double(ticks) * deltaUnit).clamped(to: range)
+            onCommit(nextValue)
+        }
     }
 
     private func stepButton(systemName: String, delta: Double) -> some View {
         Button {
+            if isEditing {
+                cancelEditing()
+            }
             onCommit((value + delta).clamped(to: range))
         } label: {
             Image(systemName: systemName)
@@ -248,9 +296,15 @@ struct PrecisionNumericControl: View {
         .buttonStyle(.plain)
     }
 
+    private func cancelEditing() {
+        isEditing = false
+        fieldFocused = false
+    }
+
     private func commitDraft() {
-        defer { isEditing = false }
-        if let parsed = parser(draftText) {
+        let textToParse = draftText
+        cancelEditing()
+        if let parsed = parser(textToParse) {
             onCommit(parsed.clamped(to: range))
         }
     }

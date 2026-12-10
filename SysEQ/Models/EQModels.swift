@@ -7,8 +7,13 @@ enum EQFilterType: Int32, CaseIterable, Identifiable, Codable, Sendable {
     case lowCut = 3
     case highCut = 4
     case notch = 5
-    case bandPass = 6
     case tiltShelf = 7
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = try container.decode(Int32.self)
+        self = EQFilterType(rawValue: raw) ?? .bell
+    }
 
     var id: Int32 { rawValue }
 
@@ -17,10 +22,9 @@ enum EQFilterType: Int32, CaseIterable, Identifiable, Codable, Sendable {
         case .bell: "Bell"
         case .lowShelf: "Low Shelf"
         case .highShelf: "High Shelf"
-        case .lowCut: "Low Cut"
-        case .highCut: "High Cut"
+        case .lowCut: "High Pass"
+        case .highCut: "Low Pass"
         case .notch: "Notch"
-        case .bandPass: "Band Pass"
         case .tiltShelf: "Tilt Shelf"
         }
     }
@@ -30,19 +34,22 @@ enum EQFilterType: Int32, CaseIterable, Identifiable, Codable, Sendable {
         case .bell: "Bell"
         case .lowShelf: "Lo Shelf"
         case .highShelf: "Hi Shelf"
-        case .lowCut: "Lo Cut"
-        case .highCut: "Hi Cut"
+        case .lowCut: "High Pass"
+        case .highCut: "Low Pass"
         case .notch: "Notch"
-        case .bandPass: "Band Pass"
         case .tiltShelf: "Tilt"
         }
+    }
+
+    var isPassFilter: Bool {
+        self == .lowCut || self == .highCut
     }
 
     var supportsGain: Bool {
         switch self {
         case .bell, .lowShelf, .highShelf, .tiltShelf:
             return true
-        case .lowCut, .highCut, .notch, .bandPass:
+        case .lowCut, .highCut, .notch:
             return false
         }
     }
@@ -51,7 +58,7 @@ enum EQFilterType: Int32, CaseIterable, Identifiable, Codable, Sendable {
         switch self {
         case .lowCut, .highCut, .lowShelf, .highShelf:
             return true
-        case .bell, .notch, .bandPass, .tiltShelf:
+        case .bell, .notch, .tiltShelf:
             return false
         }
     }
@@ -77,6 +84,13 @@ enum EQSlope: Int32, CaseIterable, Identifiable, Codable, Sendable {
 
     var cValue: SysEQSlope {
         SysEQSlope(rawValue: UInt32(rawValue))
+    }
+
+    func stepped(by delta: Int) -> EQSlope {
+        let all = Self.allCases
+        guard let index = all.firstIndex(of: self) else { return self }
+        let nextIndex = (index + delta).clamped(to: 0...(all.count - 1))
+        return all[nextIndex]
     }
 }
 
@@ -141,6 +155,37 @@ struct EQBand: Identifiable, Equatable, Codable, Sendable {
             channel_mode: channelMode.cValue
         )
     }
+
+    var supportsQ: Bool {
+        !(type.isPassFilter && slope == .db6)
+    }
+
+    /// Cutoff resonance expressed in dB relative to flat Butterworth Q (0 dB = defaultQ).
+    var passResonanceDb: Double {
+        Self.passResonanceDb(for: q)
+    }
+
+    static func passResonanceDb(for q: Double) -> Double {
+        20.0 * log10(max(q, EQConstraints.minQ) / EQConstraints.defaultQ)
+    }
+
+    static func passQ(forResonanceDb db: Double, range: ClosedRange<Double> = EQConstraints.minQ...EQConstraints.maxQ) -> Double {
+        (EQConstraints.defaultQ * pow(10.0, db / 20.0)).clamped(to: range)
+    }
+
+    /// Returns a copy configured for the target filter type, normalizing gain and Butterworth Q cleanly.
+    func withFilterType(_ newType: EQFilterType) -> EQBand {
+        var copy = self
+        let wasPass = copy.type.isPassFilter
+        copy.type = newType
+        if !newType.supportsGain {
+            copy.gainDb = 0.0
+        }
+        if newType.isPassFilter && !wasPass {
+            copy.q = EQConstraints.defaultQ
+        }
+        return copy
+    }
 }
 
 struct EQConfiguration: Equatable, Codable, Sendable {
@@ -203,19 +248,22 @@ struct PersistedAppState: Codable, Equatable, Sendable {
     var selectedOutputDeviceUID: String?
     var autoStartEngine: Bool
     var analyzerEnabled: Bool
+    var isAlwaysOnTop: Bool
 
     init(
         configuration: EQConfiguration,
         scaleRange: EQScaleRange,
         selectedOutputDeviceUID: String?,
         autoStartEngine: Bool,
-        analyzerEnabled: Bool = true
+        analyzerEnabled: Bool = true,
+        isAlwaysOnTop: Bool = false
     ) {
         self.configuration = configuration
         self.scaleRange = scaleRange
         self.selectedOutputDeviceUID = selectedOutputDeviceUID
         self.autoStartEngine = autoStartEngine
         self.analyzerEnabled = analyzerEnabled
+        self.isAlwaysOnTop = isAlwaysOnTop
     }
 
     init(from decoder: Decoder) throws {
@@ -225,6 +273,7 @@ struct PersistedAppState: Codable, Equatable, Sendable {
         self.selectedOutputDeviceUID = try container.decodeIfPresent(String.self, forKey: .selectedOutputDeviceUID)
         self.autoStartEngine = try container.decodeIfPresent(Bool.self, forKey: .autoStartEngine) ?? true
         self.analyzerEnabled = try container.decodeIfPresent(Bool.self, forKey: .analyzerEnabled) ?? true
+        self.isAlwaysOnTop = try container.decodeIfPresent(Bool.self, forKey: .isAlwaysOnTop) ?? false
     }
 }
 

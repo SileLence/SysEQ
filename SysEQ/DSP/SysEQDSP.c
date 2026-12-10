@@ -109,8 +109,18 @@ static SysEQBandParams sanitize_band(SysEQBandParams band) {
             break;
     }
 
-    if (band.type < SYSEQ_FILTER_BELL || band.type > SYSEQ_FILTER_TILT_SHELF) {
-        band.type = SYSEQ_FILTER_BELL;
+    switch (band.type) {
+        case SYSEQ_FILTER_BELL:
+        case SYSEQ_FILTER_LOW_SHELF:
+        case SYSEQ_FILTER_HIGH_SHELF:
+        case SYSEQ_FILTER_LOW_CUT:
+        case SYSEQ_FILTER_HIGH_CUT:
+        case SYSEQ_FILTER_NOTCH:
+        case SYSEQ_FILTER_TILT_SHELF:
+            break;
+        default:
+            band.type = SYSEQ_FILTER_BELL;
+            break;
     }
     if (band.channel_mode < SYSEQ_CHANNEL_STEREO || band.channel_mode > SYSEQ_CHANNEL_RIGHT) {
         band.channel_mode = SYSEQ_CHANNEL_STEREO;
@@ -213,10 +223,15 @@ static BiquadCoeffs design_second_order_shelf(bool is_high_shelf, double w0, dou
     }
 }
 
-/// Designs a multi-stage cascade for Cut or Shelf filters (6..48 dB/oct).
+/// Designs a multi-stage Butterworth cascade for High Pass / Low Pass filters (6..48 dB/oct).
 static uint32_t design_cut_cascade(bool is_high_pass, SysEQSlope slope, double w0, double user_q, BiquadCoeffs *out_stages) {
     const int order = (int)slope; // 1, 2, 3, 4, 6, 8
     uint32_t count = 0;
+
+    if (order == 1) {
+        out_stages[count++] = design_first_order_cut(is_high_pass, w0);
+        return count;
+    }
 
     if (order == 2) {
         out_stages[count++] = design_second_order_cut(is_high_pass, w0, user_q);
@@ -231,8 +246,8 @@ static uint32_t design_cut_cascade(bool is_high_pass, SysEQSlope slope, double w
     const double q_scale = user_q * M_SQRT2;
     for (int k = 0; k < biquad_count; ++k) {
         const double pole_angle = ((2.0 * k + 1.0) * M_PI) / (2.0 * order);
-        double q_stage = 1.0 / (2.0 * cos(pole_angle));
-        if (k == biquad_count - 1) {
+        double q_stage = 1.0 / (2.0 * sin(pole_angle));
+        if (k == 0) {
             q_stage = clamp_d(q_stage * q_scale, SYSEQ_MIN_Q, SYSEQ_MAX_Q);
         }
         out_stages[count++] = design_second_order_cut(is_high_pass, w0, q_stage);
@@ -269,8 +284,8 @@ static uint32_t design_shelf_cascade(bool is_high_shelf, SysEQSlope slope, doubl
     const double q_scale = user_q * M_SQRT2;
     for (int k = 0; k < biquad_count; ++k) {
         const double pole_angle = ((2.0 * k + 1.0) * M_PI) / (2.0 * order);
-        double q_stage = 1.0 / (2.0 * cos(pole_angle));
-        if (k == biquad_count - 1) {
+        double q_stage = 1.0 / (2.0 * sin(pole_angle));
+        if (k == 0) {
             q_stage = clamp_d(q_stage * q_scale, SYSEQ_MIN_Q, SYSEQ_MAX_Q);
         }
         out_stages[count++] = design_second_order_shelf(is_high_shelf, w0, q_stage, gain_per_stage);
@@ -326,13 +341,6 @@ static uint32_t design_band_stages(SysEQBandParams band, double sample_rate, Biq
         case SYSEQ_FILTER_NOTCH:
             out_stages[0] = normalize_biquad(
                 1.0, -2.0 * cos_w0, 1.0,
-                1.0 + alpha, -2.0 * cos_w0, 1.0 - alpha
-            );
-            return 1;
-
-        case SYSEQ_FILTER_BAND_PASS:
-            out_stages[0] = normalize_biquad(
-                alpha, 0.0, -alpha,
                 1.0 + alpha, -2.0 * cos_w0, 1.0 - alpha
             );
             return 1;

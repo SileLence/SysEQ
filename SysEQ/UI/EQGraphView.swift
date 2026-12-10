@@ -6,8 +6,9 @@ struct EQGraphView: View {
 
     @State private var draggingBandID: UUID?
     @State private var dragStartBand: EQBand?
-    @State private var isGraphHovered = false
-    @State private var scrollMonitor: Any?
+    @State private var hoveredBandID: UUID?
+    @State private var lastEmptyTapTime: Date = .distantPast
+    @State private var lastEmptyTapLocation: CGPoint = .zero
 
     var body: some View {
         GeometryReader { geometry in
@@ -15,7 +16,7 @@ struct EQGraphView: View {
             let sampleRate = currentSampleRate
 
             ZStack(alignment: .topLeading) {
-                // 1. Static Frequency / dB Grid Layer
+                // 1. Static Frequency / dB Grid Layer (instant single-click deselect + double-click add)
                 EQGridLayer(scaleRange: store.scaleRange)
 
                 // 2. Isolated Real-Time Spectrum Layer (45 FPS updates stay local to this subview)
@@ -55,6 +56,17 @@ struct EQGraphView: View {
                             draggingBandID = nil
                             dragStartBand = nil
                         },
+                        onHoverChanged: { hovering in
+                            if hovering {
+                                hoveredBandID = band.id
+                            } else if hoveredBandID == band.id {
+                                hoveredBandID = nil
+                            }
+                        },
+                        onHoverScrollAdjusted: { updated in
+                            // Adjust hovered band directly without altering current selection.
+                            store.updateBand(updated)
+                        },
                         onToggleEnabled: {
                             store.selectedBandID = band.id
                             store.toggleBandEnabled(id: band.id)
@@ -69,10 +81,10 @@ struct EQGraphView: View {
                     )
                 }
 
-                // 5. Live Readout Badge while dragging
-                if let draggingBandID,
-                   let band = store.configuration.bands.first(where: { $0.id == draggingBandID }) {
-                    dragTooltip(for: band, space: space)
+                // 5. Instant Live Readout Badge while hovering or dragging a node
+                if let activeReadoutID = draggingBandID ?? hoveredBandID,
+                   let band = store.configuration.bands.first(where: { $0.id == activeReadoutID }) {
+                    nodeTooltip(for: band, space: space)
                 }
             }
             .coordinateSpace(name: "eqGraph")
@@ -91,17 +103,6 @@ struct EQGraphView: View {
                 RoundedRectangle(cornerRadius: 14, style: .continuous)
                     .strokeBorder(Color.white.opacity(0.08), lineWidth: 1)
             )
-            .onHover { hovering in
-                isGraphHovered = hovering
-                if hovering {
-                    installScrollMonitor()
-                } else {
-                    removeScrollMonitor()
-                }
-            }
-            .onDisappear {
-                removeScrollMonitor()
-            }
         }
     }
 
@@ -112,7 +113,7 @@ struct EQGraphView: View {
         return 48_000.0
     }
 
-    // MARK: - Grid Layer (Also Handles Canvas Background Clicks)
+    // MARK: - Grid Layer (Instant Single-Click Deselect + Double-Click Add)
 
     private func EQGridLayer(scaleRange: EQScaleRange) -> some View {
         GeometryReader { geo in
@@ -122,20 +123,32 @@ struct EQGraphView: View {
                 drawGrid(in: &context, space: canvasSpace)
             }
             .contentShape(Rectangle())
-            .onTapGesture(count: 2) { location in
-                let freq = space.frequency(forX: location.x)
-                let gain = space.gainDb(forY: location.y)
-                let defaultType: EQFilterType = freq < 35 ? .lowCut : .bell
-                store.addBand(
-                    frequencyHz: freq,
-                    gainDb: defaultType.supportsGain ? gain : 0.0,
-                    type: defaultType,
-                    q: defaultType == .lowCut ? EQConstraints.defaultQ : 1.0
-                )
+            .onTapGesture(count: 1) { location in
+                handleEmptyGraphClick(at: location, space: space)
             }
-            .onTapGesture(count: 1) {
-                store.selectedBandID = nil
-            }
+        }
+    }
+
+    private func handleEmptyGraphClick(at location: CGPoint, space: EQCoordinateSpace) {
+        let now = Date()
+        let elapsed = now.timeIntervalSince(lastEmptyTapTime)
+        let distance = hypot(location.x - lastEmptyTapLocation.x, location.y - lastEmptyTapLocation.y)
+
+        if elapsed <= NSEvent.doubleClickInterval && distance < 14.0 {
+            lastEmptyTapTime = .distantPast
+            let freq = space.frequency(forX: location.x)
+            let gain = space.gainDb(forY: location.y)
+            let defaultType: EQFilterType = freq < 35 ? .lowCut : .bell
+            store.addBand(
+                frequencyHz: freq,
+                gainDb: defaultType.supportsGain ? gain : 0.0,
+                type: defaultType,
+                q: defaultType.isPassFilter ? EQConstraints.defaultQ : 1.0
+            )
+        } else {
+            lastEmptyTapTime = now
+            lastEmptyTapLocation = location
+            store.selectedBandID = nil
         }
     }
 
@@ -182,7 +195,7 @@ struct EQGraphView: View {
         }
     }
 
-    // MARK: - Node Drag Helper
+    // MARK: - Node Drag & Tooltip Helpers
 
     private func handleNodeDrag(band: EQBand, translation: CGSize, space: EQCoordinateSpace) {
         if draggingBandID != band.id {
@@ -204,14 +217,30 @@ struct EQGraphView: View {
         if updated.type.supportsGain {
             let originY = space.y(forGainDb: originBand.gainDb)
             updated.gainDb = space.gainDb(forY: originY + translation.height * scale)
+        } else if updated.type.isPassFilter && updated.supportsQ {
+            // Vertical drag on High Pass / Low Pass adjusts cutoff resonance Q (0 dB = flat Butterworth).
+            let originResonanceDb = originBand.passResonanceDb
+            let originY = space.y(forGainDb: originResonanceDb)
+            let newResonanceDb = space.gainDb(forY: originY + translation.height * scale)
+            updated.q = EQBand.passQ(forResonanceDb: newResonanceDb, range: 0.1...18.0)
         }
         store.updateBand(updated)
     }
 
-    private func dragTooltip(for band: EQBand, space: EQCoordinateSpace) -> some View {
+    static func nodeY(for band: EQBand, space: EQCoordinateSpace) -> CGFloat {
+        if band.type.supportsGain {
+            return space.y(forGainDb: band.gainDb)
+        }
+        if band.type.isPassFilter && band.supportsQ {
+            return space.y(forGainDb: band.passResonanceDb)
+        }
+        return space.y(forGainDb: 0.0)
+    }
+
+    private func nodeTooltip(for band: EQBand, space: EQCoordinateSpace) -> some View {
         let nodeX = space.x(for: band.frequencyHz)
-        let nodeY = band.type.supportsGain ? space.y(forGainDb: band.gainDb) : space.y(forGainDb: 0.0)
-        let xOffset: CGFloat = nodeX > space.size.width * 0.72 ? -86 : 86
+        let nodeY = Self.nodeY(for: band, space: space)
+        let xOffset: CGFloat = nodeX > space.size.width * 0.72 ? -96 : 96
         let yOffset: CGFloat = nodeY < 48 ? 28 : -28
 
         return HStack(spacing: 8) {
@@ -220,10 +249,21 @@ struct EQGraphView: View {
                 Text("•")
                     .foregroundStyle(.secondary)
                 Text(EQPalette.formatGain(band.gainDb))
+            } else if band.type.isPassFilter && band.supportsQ {
+                Text("•")
+                    .foregroundStyle(.secondary)
+                Text(EQPalette.formatGain(band.passResonanceDb))
             }
-            Text("•")
-                .foregroundStyle(.secondary)
-            Text("Q \(EQPalette.formatQ(band.q))")
+            if band.type.supportsSlope {
+                Text("•")
+                    .foregroundStyle(.secondary)
+                Text(band.slope.displayName)
+            }
+            if band.supportsQ {
+                Text("•")
+                    .foregroundStyle(.secondary)
+                Text("Q \(EQPalette.formatQ(band.q))")
+            }
         }
         .font(.system(size: 11, weight: .medium, design: .monospaced))
         .padding(.horizontal, 10)
@@ -231,36 +271,10 @@ struct EQGraphView: View {
         .background(.ultraThinMaterial, in: Capsule())
         .overlay(Capsule().strokeBorder(Color.white.opacity(0.15), lineWidth: 0.8))
         .position(
-            x: (nodeX + xOffset).clamped(to: 85...max(85, space.size.width - 85)),
+            x: (nodeX + xOffset).clamped(to: 105...max(105, space.size.width - 105)),
             y: (nodeY + yOffset).clamped(to: 20...max(20, space.size.height - 20))
         )
         .allowsHitTesting(false)
-    }
-
-    // MARK: - Scroll Wheel Q Control
-
-    private func installScrollMonitor() {
-        guard scrollMonitor == nil else { return }
-        scrollMonitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { event in
-            guard isGraphHovered, var band = store.selectedBand else {
-                return event
-            }
-            let delta = event.scrollingDeltaY
-            guard abs(delta) > 0.01 else { return event }
-
-            let sensitivity = event.modifierFlags.contains(.shift) ? 0.01 : 0.035
-            let factor = exp(Double(delta) * sensitivity)
-            band.q = (band.q * factor).clamped(to: EQConstraints.minQ...EQConstraints.maxQ)
-            store.updateBand(band)
-            return nil
-        }
-    }
-
-    private func removeScrollMonitor() {
-        if let scrollMonitor {
-            NSEvent.removeMonitor(scrollMonitor)
-            self.scrollMonitor = nil
-        }
     }
 }
 
@@ -275,15 +289,18 @@ private struct EQBandNodeView: View {
     let onSelect: () -> Void
     let onDragChanged: (CGSize) -> Void
     let onDragEnded: () -> Void
+    let onHoverChanged: (Bool) -> Void
+    let onHoverScrollAdjusted: (EQBand) -> Void
     let onToggleEnabled: () -> Void
     let onUpdateBand: (EQBand) -> Void
     let onDeleteBand: () -> Void
 
     @State private var isHovered = false
+    @State private var slopeScrollAccumulator = DiscreteScrollAccumulator()
 
     var body: some View {
         let color = EQPalette.color(forBandIndex: index)
-        let nodeY = band.type.supportsGain ? space.y(forGainDb: band.gainDb) : space.y(forGainDb: 0.0)
+        let nodeY = EQGraphView.nodeY(for: band, space: space)
         let nodePos = CGPoint(x: space.x(for: band.frequencyHz), y: nodeY)
 
         ZStack {
@@ -316,8 +333,20 @@ private struct EQBandNodeView: View {
         .frame(width: 34, height: 34)
         .contentShape(Circle())
         .opacity(isGlobalBypassed ? 0.55 : 1.0)
-        .onHover { hovering in
+        .onHoverScroll(onHoverChange: { hovering in
             isHovered = hovering
+            onHoverChanged(hovering)
+            if !hovering {
+                slopeScrollAccumulator.reset()
+            }
+        }) { event in
+            handleHoverScroll(event)
+        }
+        .onDisappear {
+            if isHovered {
+                isHovered = false
+                onHoverChanged(false)
+            }
         }
         .onTapGesture {
             onSelect()
@@ -337,6 +366,24 @@ private struct EQBandNodeView: View {
         .position(nodePos)
     }
 
+    private func handleHoverScroll(_ event: ScrollWheelEvent) {
+        if band.type.isPassFilter {
+            let steps = slopeScrollAccumulator.consume(event, preciseThreshold: 18.0)
+            guard steps != 0 else { return }
+            let nextSlope = band.slope.stepped(by: steps)
+            guard nextSlope != band.slope else { return }
+            var updated = band
+            updated.slope = nextSlope
+            onHoverScrollAdjusted(updated)
+        } else {
+            let sensitivity = event.modifierFlags.contains(.shift) ? 0.01 : 0.035
+            let factor = exp(Double(event.deltaY) * sensitivity)
+            var updated = band
+            updated.q = (band.q * factor).clamped(to: EQConstraints.minQ...EQConstraints.maxQ)
+            onHoverScrollAdjusted(updated)
+        }
+    }
+
     @ViewBuilder
     private var contextMenuContent: some View {
         Button(band.enabled ? "Disable Band" : "Enable Band") {
@@ -349,12 +396,7 @@ private struct EQBandNodeView: View {
             Picker("", selection: Binding(
                 get: { band.type },
                 set: { newType in
-                    var updated = band
-                    updated.type = newType
-                    if !newType.supportsGain {
-                        updated.gainDb = 0.0
-                    }
-                    onUpdateBand(updated)
+                    onUpdateBand(band.withFilterType(newType))
                 }
             )) {
                 ForEach(EQFilterType.allCases) { type in

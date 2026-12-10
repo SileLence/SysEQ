@@ -132,7 +132,9 @@ final class SysEQDSPTests: XCTestCase {
         let cases: [(EQSlope, Double)] = [
             (.db6, -7.0),
             (.db12, -12.3),
+            (.db18, -18.1),
             (.db24, -24.1),
+            (.db36, -36.1),
             (.db48, -48.1)
         ]
 
@@ -152,6 +154,11 @@ final class SysEQDSPTests: XCTestCase {
             processor.reset()
             let gainOneOctaveBelow = measureSineGainDb(processor: processor, frequencyHz: 50.0)
             XCTAssertEqual(gainOneOctaveBelow, expectedAt50Hz, accuracy: 0.8, "Slope mismatch for \(slope.displayName)")
+
+            // Passband well above cutoff should remain flat 0.0 dB (no unintended resonance bump)
+            processor.reset()
+            let passbandGain = measureSineGainDb(processor: processor, frequencyHz: 1000.0)
+            XCTAssertEqual(passbandGain, 0.0, accuracy: 0.15, "Passband mismatch for \(slope.displayName)")
         }
 
         let highCut = EQBand(
@@ -167,7 +174,7 @@ final class SysEQDSPTests: XCTestCase {
         XCTAssertEqual(measureSineGainDb(processor: processor, frequencyHz: 4000.0), -24.1, accuracy: 1.0)
     }
 
-    func testNotchBandPassAndTiltShelf() {
+    func testNotchAndTiltShelf() {
         let processor = EQDSPProcessor(sampleRate: defaultSampleRate)
 
         let notch = EQBand(type: .notch, frequencyHz: 124.0, q: 10.0)
@@ -175,13 +182,6 @@ final class SysEQDSPTests: XCTestCase {
         XCTAssertLessThan(measureSineGainDb(processor: processor, frequencyHz: 124.0), -35.0)
         processor.reset()
         XCTAssertEqual(measureSineGainDb(processor: processor, frequencyHz: 1000.0), 0.0, accuracy: 0.1)
-
-        let bandPass = EQBand(type: .bandPass, frequencyHz: 1000.0, q: 2.0)
-        processor.apply(EQConfiguration(bands: [bandPass]))
-        processor.reset()
-        XCTAssertEqual(measureSineGainDb(processor: processor, frequencyHz: 1000.0), 0.0, accuracy: 0.1)
-        processor.reset()
-        XCTAssertLessThan(measureSineGainDb(processor: processor, frequencyHz: 100.0), -20.0)
 
         let tilt = EQBand(type: .tiltShelf, frequencyHz: 1000.0, gainDb: 6.0, q: EQConstraints.defaultQ)
         processor.apply(EQConfiguration(bands: [tilt]))
@@ -403,5 +403,32 @@ final class SysEQDSPTests: XCTestCase {
             let minDb = mags.min() ?? 0.0
             XCTAssertLessThan(minDb, -40.0, "Notch depth should remain consistent at \(testFreq) Hz")
         }
+    }
+
+    func testSlopeSteppingAndBandTypeNormalization() {
+        XCTAssertEqual(EQSlope.db6.stepped(by: 1), .db12)
+        XCTAssertEqual(EQSlope.db12.stepped(by: 1), .db18)
+        XCTAssertEqual(EQSlope.db48.stepped(by: 1), .db48)
+        XCTAssertEqual(EQSlope.db6.stepped(by: -1), .db6)
+
+        let bell = EQBand(type: .bell, frequencyHz: 124.0, gainDb: -4.0, q: 4.0)
+        let converted = bell.withFilterType(.lowCut)
+        XCTAssertEqual(converted.type, .lowCut)
+        XCTAssertEqual(converted.gainDb, 0.0)
+        XCTAssertEqual(converted.q, EQConstraints.defaultQ, accuracy: 1e-6)
+        XCTAssertEqual(EQFilterType.lowCut.displayName, "High Pass")
+        XCTAssertEqual(EQFilterType.highCut.displayName, "Low Pass")
+
+        // Pass filter resonance dB <-> Q round-trip
+        XCTAssertEqual(EQBand.passResonanceDb(for: EQConstraints.defaultQ), 0.0, accuracy: 1e-6)
+        for targetDb in [-6.0, 0.0, 3.0, 6.5] {
+            let q = EQBand.passQ(forResonanceDb: targetDb)
+            XCTAssertEqual(EQBand.passResonanceDb(for: q), targetDb, accuracy: 1e-4)
+        }
+
+        // Legacy removed Band Pass rawValue (6) decodes safely to .bell
+        let legacyData = Data("6".utf8)
+        let decoded = try? JSONDecoder().decode(EQFilterType.self, from: legacyData)
+        XCTAssertEqual(decoded, .bell)
     }
 }

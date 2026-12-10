@@ -17,11 +17,6 @@ struct ContentView: View {
         }
         .padding(16)
         .background(Color(red: 0.055, green: 0.06, blue: 0.08))
-        .background(
-            WindowAccessor { window in
-                WindowCoordinator.shared.register(window)
-            }
-        )
         .preferredColorScheme(.dark)
         .sheet(isPresented: $showingSavePresetSheet) {
             savePresetSheet
@@ -45,13 +40,14 @@ struct ContentView: View {
                         Text(store.audioEngine.status.displayText)
                             .font(.caption.weight(.medium))
                             .lineLimit(1)
+                            .fixedSize(horizontal: shouldPreventStatusTruncation, vertical: false)
                     }
                     .padding(.horizontal, 9)
                     .padding(.vertical, 4)
                     .background(Color.white.opacity(0.06), in: Capsule())
                 }
                 .buttonStyle(.plain)
-                .help(store.audioEngine.status.isRunning ? "Click to stop audio engine" : "Click to start audio engine")
+                .quickTooltip(store.audioEngine.status.isRunning ? "Click to stop audio engine" : "Click to start audio engine")
 
                 if case .permissionRequired = store.audioEngine.status {
                     Button("Grant Access") {
@@ -64,6 +60,7 @@ struct ContentView: View {
                     .controlSize(.small)
                 }
             }
+            .layoutPriority(1)
 
             Spacer(minLength: 8)
 
@@ -112,6 +109,7 @@ struct ContentView: View {
             .padding(.horizontal, 9)
             .padding(.vertical, 5)
             .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 7))
+            .quickTooltip("EQ Presets")
 
             // Output Device Picker
             Picker("Output", selection: Binding(
@@ -126,6 +124,7 @@ struct ContentView: View {
             .labelsHidden()
             .frame(maxWidth: 165)
             .controlSize(.small)
+            .quickTooltip("Audio Output Device")
 
             // dB Scale Range
             Picker("Scale", selection: $store.scaleRange) {
@@ -136,7 +135,7 @@ struct ContentView: View {
             .labelsHidden()
             .frame(width: 82)
             .controlSize(.small)
-            .help("Vertical dB display range")
+            .quickTooltip("Vertical dB display range")
 
             // Real-Time Analyzer Toggle
             Button {
@@ -159,14 +158,15 @@ struct ContentView: View {
             }
             .buttonStyle(.plain)
             .fixedSize()
-            .help("Toggle Pre/Post Real-Time Spectrum Analyzer")
+            .quickTooltip("Toggle Pre/Post Real-Time Spectrum Analyzer")
 
-            // Global Preamp (0.1 dB steps)
+            // Global Preamp (0.1 dB button steps, 1.0 dB scroll steps)
             PrecisionNumericControl(
                 title: "OUT",
                 value: store.configuration.preampDb,
                 range: EQConstraints.minPreampDb...EQConstraints.maxPreampDb,
                 step: 0.1,
+                scrollStep: 1.0,
                 formatter: EQPalette.formatGain,
                 parser: EQPalette.parseDecibelInput
             ) { newPreamp in
@@ -202,7 +202,35 @@ struct ContentView: View {
                 )
             }
             .buttonStyle(.plain)
-            .help("Toggle Global Bypass (Cmd+B)")
+            .fixedSize()
+            .quickTooltip("Toggle Global Bypass (Cmd+B)")
+
+            // Always on Top Pin Button
+            Button {
+                store.isAlwaysOnTop.toggle()
+            } label: {
+                Image(systemName: store.isAlwaysOnTop ? "pin.fill" : "pin")
+                    .font(.system(size: 12, weight: .medium))
+                    .padding(6)
+                    .background(
+                        store.isAlwaysOnTop
+                            ? Color(red: 0.95, green: 0.72, blue: 0.22).opacity(0.22)
+                            : Color.white.opacity(0.06),
+                        in: RoundedRectangle(cornerRadius: 7)
+                    )
+                    .foregroundStyle(store.isAlwaysOnTop ? Color(red: 1.0, green: 0.80, blue: 0.34) : .secondary)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 7)
+                            .strokeBorder(
+                                store.isAlwaysOnTop
+                                    ? Color(red: 1.0, green: 0.80, blue: 0.34).opacity(0.45)
+                                    : Color.clear,
+                                lineWidth: 1
+                            )
+                    )
+            }
+            .buttonStyle(.plain)
+            .quickTooltip(store.isAlwaysOnTop ? "Always on Top: Enabled" : "Pin Window Always on Top")
 
             // Settings Popover
             Button {
@@ -215,6 +243,7 @@ struct ContentView: View {
                     .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 7))
             }
             .buttonStyle(.plain)
+            .quickTooltip("System Settings")
             .popover(isPresented: $showingSettingsPopover, arrowEdge: .bottom) {
                 settingsPopover
             }
@@ -286,6 +315,15 @@ struct ContentView: View {
         guard !trimmed.isEmpty else { return }
         store.saveCurrentAsPreset(name: trimmed)
         showingSavePresetSheet = false
+    }
+
+    private var shouldPreventStatusTruncation: Bool {
+        switch store.audioEngine.status {
+        case .running, .stopped, .starting:
+            return true
+        case .permissionRequired, .error:
+            return false
+        }
     }
 
     private var statusColor: Color {
