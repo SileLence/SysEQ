@@ -305,11 +305,26 @@ final class SysEQDSPTests: XCTestCase {
             XCTAssertEqual(decoded, freq, accuracy: 0.05)
         }
 
+        // Edge nodes at 20 Hz and 20 kHz sit symmetrically inside the frame while curves span 0...width.
+        let leftEdgeX = space.x(for: 20.0)
+        let rightEdgeX = space.x(for: 20_000.0)
+        XCTAssertGreaterThanOrEqual(leftEdgeX, 14.0)
+        XCTAssertLessThanOrEqual(rightEdgeX, space.size.width - 14.0)
+        XCTAssertEqual(leftEdgeX, space.size.width - rightEdgeX, accuracy: 0.01)
+
+        let fullFreqs = space.logFrequencies(sampleCount: 360)
+        XCTAssertEqual(space.x(for: fullFreqs.first!), 0.0, accuracy: 0.01)
+        XCTAssertEqual(space.x(for: fullFreqs.last!), space.size.width, accuracy: 0.01)
+
         for gain in [-12.0, -4.0, 0.0, 5.3, 12.0] {
             let y = space.y(forGainDb: gain)
             let decoded = space.gainDb(forY: y)
             XCTAssertEqual(decoded, gain, accuracy: 0.1)
         }
+        XCTAssertGreaterThanOrEqual(space.y(forGainDb: 12.0), 12.0)
+        XCTAssertLessThanOrEqual(space.y(forGainDb: -12.0), space.size.height - 12.0)
+        XCTAssertGreaterThan(space.unclampedY(forGainDb: -24.0), space.size.height)
+        XCTAssertLessThan(space.unclampedY(forGainDb: 24.0), 0.0)
 
         XCTAssertEqual(EQPalette.parseFrequencyInput("1.24k"), 1240.0)
         XCTAssertEqual(EQPalette.parseDecibelInput("-4,3 dB"), -4.3)
@@ -661,5 +676,90 @@ final class SysEQDSPTests: XCTestCase {
         // 0 dBFS anti-phase stereo sine must calibrate right at 0.0 dBFS (not +4.26 dBFS, and not cancelled!).
         XCTAssertEqual(denseFrame.preDb[2], 0.0, accuracy: 0.05)
         XCTAssertEqual(denseFrame.postDb[2], 0.0, accuracy: 0.05)
+    }
+
+    func testMatchedHighCutAndLowCutSymmetryAt20HzAnd20kHz() {
+        let lowCut6 = EQBand(type: .lowCut, frequencyHz: 20.0, q: EQConstraints.defaultQ, slope: .db6)
+        let highCut6 = EQBand(type: .highCut, frequencyHz: 20_000.0, q: EQConstraints.defaultQ, slope: .db6)
+
+        let lcMags = EQDSPProcessor.bandMagnitudeResponse(
+            for: lowCut6,
+            sampleRate: defaultSampleRate,
+            frequenciesHz: [20.0, 40.0, 80.0]
+        )
+        let hcMags = EQDSPProcessor.bandMagnitudeResponse(
+            for: highCut6,
+            sampleRate: defaultSampleRate,
+            frequenciesHz: [20_000.0, 10_000.0, 5_000.0]
+        )
+
+        // Both hit exact -3.01 dB at cutoff and match symmetrically 1 & 2 octaves into the passband.
+        XCTAssertEqual(lcMags[0], -3.01, accuracy: 0.05)
+        XCTAssertEqual(hcMags[0], -3.01, accuracy: 0.05)
+        XCTAssertEqual(hcMags[1], lcMags[1], accuracy: 0.25)
+        XCTAssertEqual(hcMags[2], lcMags[2], accuracy: 0.1)
+
+        // All Butterworth slopes (6..48 dB/oct) at 20 kHz have exact -3.01 dB cutoff and zero passband bump.
+        let passbandProbes = [100.0, 1000.0, 5000.0, 10_000.0, 15_000.0, 18_000.0, 20_000.0]
+        for slope in EQSlope.allCases {
+            let hc = EQBand(type: .highCut, frequencyHz: 20_000.0, q: EQConstraints.defaultQ, slope: slope)
+            let mags = EQDSPProcessor.bandMagnitudeResponse(
+                for: hc,
+                sampleRate: defaultSampleRate,
+                frequenciesHz: passbandProbes
+            )
+            XCTAssertEqual(mags.last ?? 0.0, -3.01, accuracy: 0.05, "20 kHz cutoff error for \(slope.displayName)")
+            for mag in mags {
+                XCTAssertLessThanOrEqual(mag, 0.02, "Unexpected passband bump for \(slope.displayName): \(mag) dB")
+            }
+        }
+
+        // Verify audio-thread processing matches the predicted matched-filter curve at 10 kHz and 20 kHz.
+        let processor = EQDSPProcessor(sampleRate: defaultSampleRate)
+        processor.apply(EQConfiguration(bands: [highCut6]))
+        processor.reset()
+        XCTAssertEqual(measureSineGainDb(processor: processor, frequencyHz: 10_000.0), hcMags[1], accuracy: 0.1)
+        processor.reset()
+        XCTAssertEqual(measureSineGainDb(processor: processor, frequencyHz: 20_000.0), hcMags[0], accuracy: 0.1)
+    }
+
+    func testMatchedBellAndHighShelfBoostCutDuality() {
+        let probes = [50.0, 500.0, 2000.0, 8000.0, 12_000.0, 16_000.0, 20_000.0]
+
+        // Bell +30 dB and -30 dB at 16 kHz must hit exact ±30 dB and cancel to 0 dB across the spectrum.
+        let bellBoost = EQBand(type: .bell, frequencyHz: 16_000.0, gainDb: 30.0, q: 4.0)
+        let bellCut = EQBand(type: .bell, frequencyHz: 16_000.0, gainDb: -30.0, q: 4.0)
+        let boostAt16k = EQDSPProcessor.bandMagnitudeResponse(for: bellBoost, sampleRate: defaultSampleRate, frequenciesHz: [16_000.0])[0]
+        let cutAt16k = EQDSPProcessor.bandMagnitudeResponse(for: bellCut, sampleRate: defaultSampleRate, frequenciesHz: [16_000.0])[0]
+        XCTAssertEqual(boostAt16k, 30.0, accuracy: 0.05)
+        XCTAssertEqual(cutAt16k, -30.0, accuracy: 0.05)
+
+        let bellSum = EQDSPProcessor.magnitudeResponse(
+            for: EQConfiguration(bands: [bellBoost, bellCut]),
+            sampleRate: defaultSampleRate,
+            frequenciesHz: probes
+        )
+        for (idx, db) in bellSum.enumerated() {
+            XCTAssertEqual(db, 0.0, accuracy: 1e-4, "Bell duality mismatch at \(probes[idx]) Hz")
+        }
+
+        // High Shelf +24 dB and -24 dB at 12 kHz (12 & 24 dB/oct) must cancel cleanly and hit exact midpoint.
+        for slope in [EQSlope.db12, EQSlope.db24] {
+            let hsBoost = EQBand(type: .highShelf, frequencyHz: 12_000.0, gainDb: 24.0, q: EQConstraints.defaultQ, slope: slope)
+            let hsCut = EQBand(type: .highShelf, frequencyHz: 12_000.0, gainDb: -24.0, q: EQConstraints.defaultQ, slope: slope)
+            let midBoost = EQDSPProcessor.bandMagnitudeResponse(for: hsBoost, sampleRate: defaultSampleRate, frequenciesHz: [12_000.0])[0]
+            let midCut = EQDSPProcessor.bandMagnitudeResponse(for: hsCut, sampleRate: defaultSampleRate, frequenciesHz: [12_000.0])[0]
+            XCTAssertEqual(midBoost, 12.0, accuracy: 0.05)
+            XCTAssertEqual(midCut, -12.0, accuracy: 0.05)
+
+            let hsSum = EQDSPProcessor.magnitudeResponse(
+                for: EQConfiguration(bands: [hsBoost, hsCut]),
+                sampleRate: defaultSampleRate,
+                frequenciesHz: probes
+            )
+            for (idx, db) in hsSum.enumerated() {
+                XCTAssertEqual(db, 0.0, accuracy: 1e-4, "High Shelf \(slope.displayName) duality mismatch at \(probes[idx]) Hz")
+            }
+        }
     }
 }

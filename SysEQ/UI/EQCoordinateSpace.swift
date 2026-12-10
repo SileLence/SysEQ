@@ -19,37 +19,63 @@ struct EQCoordinateSpace: Sendable {
         self.maxFreqHz = maxFreqHz
     }
 
-    private var logMin: Double { log10(minFreqHz) }
-    private var logMax: Double { log10(maxFreqHz) }
-    private var logSpan: Double { logMax - logMin }
+    /// Symmetric visual overshoot beyond [minFreqHz, maxFreqHz] in decades (~1.8% width per side)
+    /// so band nodes and their selection halos at 20 Hz / 20 kHz sit completely inside the graph
+    /// while EQ curves and RTA fill seamlessly to the left and right borders (Pro-Q style).
+    static let visualFreqEdgeDecades: Double = 0.055
+
+    /// Symmetric visual overshoot beyond ±scaleRange (~4.1% height per side) so band nodes at
+    /// ±maxDb stay completely inside the top and bottom borders while curves run edge-to-edge.
+    static let visualGainEdgeRatio: Double = 0.09
+
+    var visualMinFreqHz: Double { minFreqHz / pow(10.0, Self.visualFreqEdgeDecades) }
+    var visualMaxFreqHz: Double { maxFreqHz * pow(10.0, Self.visualFreqEdgeDecades) }
+
+    private var visualLogMin: Double { log10(visualMinFreqHz) }
+    private var visualLogMax: Double { log10(visualMaxFreqHz) }
+    private var visualLogSpan: Double { visualLogMax - visualLogMin }
+    private var visualMaxDb: Double { scaleRange.rawValue * (1.0 + Self.visualGainEdgeRatio) }
 
     func x(for frequencyHz: Double) -> CGFloat {
-        guard size.width > 0, logSpan > 0 else { return 0 }
-        let clamped = frequencyHz.clamped(to: minFreqHz...maxFreqHz)
-        let norm = (log10(clamped) - logMin) / logSpan
+        guard size.width > 0, visualLogSpan > 0 else { return 0 }
+        let clamped = frequencyHz.clamped(to: visualMinFreqHz...visualMaxFreqHz)
+        let norm = (log10(clamped) - visualLogMin) / visualLogSpan
         return CGFloat(norm) * size.width
     }
 
     func frequency(forX x: CGFloat) -> Double {
         guard size.width > 0 else { return minFreqHz }
         let norm = Double((x / size.width).clamped(to: 0...1))
-        return pow(10.0, logMin + norm * logSpan).clamped(to: minFreqHz...maxFreqHz)
+        return pow(10.0, visualLogMin + norm * visualLogSpan).clamped(to: minFreqHz...maxFreqHz)
     }
 
     func y(forGainDb gainDb: Double) -> CGFloat {
         guard size.height > 0 else { return 0 }
-        let maxDb = scaleRange.rawValue
+        let maxDb = visualMaxDb
         let clamped = gainDb.clamped(to: -maxDb...maxDb)
         let norm = (maxDb - clamped) / (2.0 * maxDb)
         return CGFloat(norm) * size.height
     }
 
+    /// Unclamped vertical mapping for EQ response curves so steep cuts and high-Q peaks exit
+    /// cleanly past the top/bottom borders instead of drawing a flat horizontal line along the edge.
+    func unclampedY(forGainDb gainDb: Double) -> CGFloat {
+        guard size.height > 0 else { return 0 }
+        let maxDb = visualMaxDb
+        let norm = (maxDb - gainDb) / (2.0 * maxDb)
+        let rawY = CGFloat(norm) * size.height
+        let offscreenLimit = size.height * 4.0
+        return rawY.clamped(to: (-offscreenLimit)...(size.height + offscreenLimit))
+    }
+
     func gainDb(forY y: CGFloat) -> Double {
         guard size.height > 0 else { return 0 }
-        let maxDb = scaleRange.rawValue
+        let maxVisual = visualMaxDb
         let norm = Double((y / size.height).clamped(to: 0...1))
-        let rawDb = maxDb - norm * (2.0 * maxDb)
-        return Self.roundToTenth(rawDb).clamped(to: EQConstraints.minGainDb...EQConstraints.maxGainDb)
+        let rawDb = maxVisual - norm * (2.0 * maxVisual)
+        let lowerBound = max(-scaleRange.rawValue, EQConstraints.minGainDb)
+        let upperBound = min(scaleRange.rawValue, EQConstraints.maxGainDb)
+        return Self.roundToTenth(rawDb).clamped(to: lowerBound...upperBound)
     }
 
     func y(forSpectrumDb db: Double, minDb: Double = -90.0, maxDb: Double = 0.0) -> CGFloat {
@@ -60,10 +86,10 @@ struct EQCoordinateSpace: Sendable {
     }
 
     func logFrequencies(sampleCount: Int) -> [Double] {
-        guard sampleCount > 1 else { return [minFreqHz] }
+        guard sampleCount > 1 else { return [visualMinFreqHz] }
         return (0..<sampleCount).map { idx in
             let t = Double(idx) / Double(sampleCount - 1)
-            return pow(10.0, logMin + t * logSpan)
+            return pow(10.0, visualLogMin + t * visualLogSpan)
         }
     }
 
@@ -85,11 +111,13 @@ struct EQCoordinateSpace: Sendable {
             -1.2, 1.2
         ]
 
+        let minF = visualMinFreqHz
+        let maxF = visualMaxFreqHz
         for band in bands {
             let safeQ = max(band.q, 0.5)
             for factor in localFactors {
                 let candidate = band.frequencyHz * pow(2.0, factor / safeQ)
-                if candidate >= minFreqHz && candidate <= maxFreqHz {
+                if candidate >= minF && candidate <= maxF {
                     freqs.append(candidate)
                 }
             }
@@ -105,6 +133,7 @@ struct EQCoordinateSpace: Sendable {
     }
 
     static let gridFrequenciesHz: [(hz: Double, label: String?)] = [
+        (20, "20"),
         (30, "30"),
         (40, nil),
         (50, "50"),
@@ -130,7 +159,8 @@ struct EQCoordinateSpace: Sendable {
         (7000, nil),
         (8000, nil),
         (9000, nil),
-        (10000, "10k")
+        (10000, "10k"),
+        (20000, "20k")
     ]
 }
 

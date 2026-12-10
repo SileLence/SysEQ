@@ -32,7 +32,7 @@
 #define SYSEQ_INDEX_MASK 0x3u
 
 /// Cytomic Linear Trapezoidal Integrated State Variable Filter (TPT SVF) stage.
-/// Matches RBJ / bilinear biquad transfer functions to double-precision epsilon while
+/// Executes Vicanek (2016) analog-matched zero-latency transfer functions while
 /// remaining bounded and artifact-free under rapid high-Q parameter sweeps.
 typedef struct {
     double g;
@@ -204,62 +204,323 @@ static SVFStage make_second_order_stage(double g, double k, double m0, double m1
     return st;
 }
 
-static SVFStage design_first_order_cut(bool is_high_pass, double g0) {
-    if (is_high_pass) {
-        return make_first_order_stage(g0, 1.0, -1.0);
-    } else {
-        return make_first_order_stage(g0, 0.0, 1.0);
+/// Converts a stable 1st-order digital transfer function (b0 + b1*z^-1) / (1 + a1*z^-1)
+/// into an algebraically identical Cytomic TPT SVF 1st-order stage.
+static SVFStage biquad1_to_svf(double b0, double b1, double a1) {
+    const double den_m = 1.0 - a1;
+    const double den_p = 1.0 + a1;
+    if (den_m <= 1e-15 || den_p <= 1e-15) {
+        return make_identity_stage();
     }
+    const double g = den_p / den_m;
+    const double m0 = (b0 - b1) / den_m;
+    const double m1 = (b0 + b1) / den_p - m0;
+    if (!isfinite(g) || g <= 1e-15 || !isfinite(m0) || !isfinite(m1)) {
+        return make_identity_stage();
+    }
+    return make_first_order_stage(g, m0, m1);
 }
 
-static SVFStage design_second_order_cut(bool is_high_pass, double g0, double q) {
-    const double k = 1.0 / q;
-    if (is_high_pass) {
-        return make_second_order_stage(g0, k, 1.0, -k, -1.0);
-    } else {
-        return make_second_order_stage(g0, k, 0.0, 0.0, 1.0);
+/// Converts a stable 2nd-order digital transfer function
+/// (b0 + b1*z^-1 + b2*z^-2) / (1 + a1*z^-1 + a2*z^-2)
+/// into an algebraically identical Cytomic TPT SVF 2nd-order stage.
+static SVFStage biquad2_to_svf(double b0, double b1, double b2, double a1, double a2) {
+    const double sum_a = 1.0 + a1 + a2;
+    const double alt_a = 1.0 - a1 + a2;
+    const double one_minus_a2 = 1.0 - a2;
+    if (sum_a <= 1e-15 || alt_a <= 1e-15 || one_minus_a2 <= 1e-15) {
+        return make_identity_stage();
     }
+    const double prod = sum_a * alt_a;
+    const double g = sqrt(sum_a / alt_a);
+    const double k = (2.0 * one_minus_a2) / sqrt(prod);
+    const double m0 = (b0 - b1 + b2) / alt_a;
+    const double m2 = (b0 + b1 + b2) / sum_a - m0;
+    const double m1 = (2.0 * (b0 - b2)) / (g * alt_a) - k * m0;
+    if (!isfinite(g) || g <= 1e-15 || !isfinite(k) || k <= 1e-15 ||
+        !isfinite(m0) || !isfinite(m1) || !isfinite(m2)) {
+        return make_identity_stage();
+    }
+    return make_second_order_stage(g, k, m0, m1, m2);
 }
 
-static SVFStage design_first_order_shelf(bool is_high_shelf, double g0, double gain_db) {
+/// Inverts a minimum-phase biquad transfer function: H_inv(z) = 1 / H(z).
+static bool invert_biquad(double *b0, double *b1, double *b2, double *a1, double *a2) {
+    if (!isfinite(*b0) || fabs(*b0) <= 1e-15) {
+        return false;
+    }
+    const double inv = 1.0 / (*b0);
+    const double nb0 = inv;
+    const double nb1 = (*a1) * inv;
+    const double nb2 = (*a2) * inv;
+    const double na1 = (*b1) * inv;
+    const double na2 = (*b2) * inv;
+    *b0 = nb0;
+    *b1 = nb1;
+    *b2 = nb2;
+    *a1 = na1;
+    *a2 = na2;
+    return true;
+}
+
+/// Vicanek (2016) impulse-invariant pole placement for analog prototype poles at (w0, Q).
+/// Uses overflow-free exponentials for overdamped poles (q > 1).
+static void vicanek_poles(double w0, double q_factor, double *out_a1, double *out_a2) {
+    const double q = 0.5 / q_factor;
+    const double e = exp(-q * w0);
+    if (q <= 1.0) {
+        const double d = sqrt(fmax(0.0, 1.0 - q * q)) * w0;
+        *out_a1 = -2.0 * e * cos(d);
+    } else {
+        const double r = sqrt(fmax(0.0, q * q - 1.0));
+        const double p1 = exp(-w0 / (q + r));
+        const double p2 = exp(-(q + r) * w0);
+        *out_a1 = -(p1 + p2);
+    }
+    *out_a2 = e * e;
+}
+
+/// Vicanek (2016) matched 1st-order Low Pass / High Pass filter (Zero Latency, no Nyquist cramping).
+static SVFStage design_first_order_cut(bool is_high_pass, double w0) {
+    if (w0 < 1e-4) {
+        const double g0 = tan(0.5 * w0);
+        return is_high_pass ? make_first_order_stage(g0, 1.0, -1.0)
+                            : make_first_order_stage(g0, 0.0, 1.0);
+    }
+
+    const double a1 = -exp(-w0);
+    const double A0 = (1.0 + a1) * (1.0 + a1);
+    const double A1 = (1.0 - a1) * (1.0 - a1);
+    const double s = sin(0.5 * w0);
+    const double phi1 = s * s;
+    const double phi0 = 1.0 - phi1;
+    const double D_w0 = A0 * phi0 + A1 * phi1;
+
+    if (is_high_pass) {
+        const double b0 = sqrt(fmax(0.5 * D_w0 / (4.0 * phi1), 0.0));
+        return biquad1_to_svf(b0, -b0, a1);
+    }
+
+    const double B0 = A0;
+    const double B1 = fmax((0.5 * D_w0 - B0 * phi0) / phi1, 0.0);
+    const double sB0 = sqrt(B0);
+    const double sB1 = sqrt(B1);
+    const double b0 = 0.5 * (sB0 + sB1);
+    const double b1 = 0.5 * (sB0 - sB1);
+    return biquad1_to_svf(b0, b1, a1);
+}
+
+/// Vicanek (2016) matched 2nd-order Low Pass (b2 = 0) / High Pass filter (Zero Latency).
+static SVFStage design_second_order_cut(bool is_high_pass, double w0, double q) {
+    if (w0 < 1e-4) {
+        const double g0 = tan(0.5 * w0);
+        const double k = 1.0 / q;
+        return is_high_pass ? make_second_order_stage(g0, k, 1.0, -k, -1.0)
+                            : make_second_order_stage(g0, k, 0.0, 0.0, 1.0);
+    }
+
+    double a1 = 0.0, a2 = 0.0;
+    vicanek_poles(w0, q, &a1, &a2);
+
+    const double A0 = (1.0 + a1 + a2) * (1.0 + a1 + a2);
+    const double A1 = (1.0 - a1 + a2) * (1.0 - a1 + a2);
+    const double A2 = -4.0 * a2;
+    const double s = sin(0.5 * w0);
+    const double phi1 = s * s;
+    const double phi0 = 1.0 - phi1;
+    const double phi2 = 4.0 * phi0 * phi1;
+    const double D_w0 = A0 * phi0 + A1 * phi1 + A2 * phi2;
+
+    if (is_high_pass) {
+        const double b = q * sqrt(fmax(D_w0, 0.0)) / (4.0 * phi1);
+        return biquad2_to_svf(b, -2.0 * b, b, a1, a2);
+    }
+
+    const double B0 = A0;
+    const double R1 = D_w0 * q * q;
+    const double B1 = fmax((R1 - B0 * phi0) / phi1, 0.0);
+    const double sB0 = sqrt(B0);
+    const double sB1 = sqrt(B1);
+    const double b0 = 0.5 * (sB0 + sB1);
+    const double b1 = 0.5 * (sB0 - sB1);
+    return biquad2_to_svf(b0, b1, 0.0, a1, a2);
+}
+
+/// Exact 3-point analog-matched 1st-order Shelf (DC, f0 midpoint, and Nyquist).
+static SVFStage design_first_order_shelf(bool is_high_shelf, double w0, double gain_db) {
+    if (fabs(gain_db) < 1e-6) {
+        return make_identity_stage();
+    }
     const double a = pow(10.0, gain_db * 0.025);
     const double a_sq = a * a;
+    const double t = tan(0.5 * w0);
+    const double r = M_PI / w0;
+    const double r2 = r * r;
+    const double r2_minus_1 = fmax(r2 - 1.0, 1e-18);
+
     if (is_high_shelf) {
-        return make_first_order_stage(g0 * a, a_sq, 1.0 - a_sq);
+        const double gn = (a_sq * (1.0 + a_sq * r2)) / (a_sq + r2);
+        const double g = t * a * sqrt(r2_minus_1 / (a_sq + r2));
+        const double m0 = sqrt(fmax(gn, 1e-30));
+        return make_first_order_stage(g, m0, 1.0 - m0);
     } else {
-        return make_first_order_stage(g0 / a, 1.0, a_sq - 1.0);
+        const double gn = (a_sq * (a_sq + r2)) / (1.0 + a_sq * r2);
+        const double g = t * sqrt(r2_minus_1 / (1.0 + a_sq * r2));
+        const double m0 = sqrt(fmax(gn, 1e-30));
+        return make_first_order_stage(g, m0, a_sq - m0);
     }
 }
 
-static SVFStage design_second_order_shelf(bool is_high_shelf, double g0, double q, double gain_db) {
-    const double a = pow(10.0, gain_db * 0.025);
+/// Dual pole-below-w0 Vicanek matched 2nd-order Shelf (exact boost/cut inversion symmetry).
+static SVFStage design_second_order_shelf(bool is_high_shelf, double w0, double q, double gain_db) {
+    if (fabs(gain_db) < 1e-6) {
+        return make_identity_stage();
+    }
+    if (w0 < 1e-4) {
+        const double g0 = tan(0.5 * w0);
+        const double a = pow(10.0, gain_db * 0.025);
+        const double sqrt_a = sqrt(a);
+        const double a_sq = a * a;
+        const double k = 1.0 / q;
+        if (is_high_shelf) {
+            return make_second_order_stage(g0 * sqrt_a, k, a_sq, k * (1.0 - a) * a, 1.0 - a_sq);
+        } else {
+            return make_second_order_stage(g0 / sqrt_a, k, 1.0, k * (a - 1.0), a_sq - 1.0);
+        }
+    }
+
+    // Design the side whose pole frequency wp < w0 (HS cut or LS boost) so poles never alias past Nyquist,
+    // then invert for the opposite gain sign for exact boost/cut duality.
+    const bool invert = (is_high_shelf && gain_db > 0.0) || (!is_high_shelf && gain_db < 0.0);
+    const double gdb_design = invert ? -gain_db : gain_db;
+    const double a = pow(10.0, gdb_design * 0.025);
     const double sqrt_a = sqrt(a);
     const double a_sq = a * a;
-    const double k = 1.0 / q;
+
+    const double wp = is_high_shelf ? (w0 * sqrt_a) : (w0 / sqrt_a);
+    double a1 = 0.0, a2 = 0.0;
+    vicanek_poles(wp, q, &a1, &a2);
+
+    const double A0 = (1.0 + a1 + a2) * (1.0 + a1 + a2);
+    const double A1 = (1.0 - a1 + a2) * (1.0 - a1 + a2);
+    const double A2 = -4.0 * a2;
+
+    const double s = sin(0.5 * w0);
+    const double phi1 = s * s;
+    const double phi0 = 1.0 - phi1;
+    const double phi2 = 4.0 * phi0 * phi1;
+
+    const double r = M_PI / w0;
+    const double r2 = r * r;
+    const double mid_term = (a * r2) / (q * q);
+    double num_nyq = 0.0;
+    double den_nyq = 0.0;
+    double B0 = 0.0;
     if (is_high_shelf) {
-        return make_second_order_stage(g0 * sqrt_a, k, a_sq, k * (1.0 - a) * a, 1.0 - a_sq);
+        const double t_num = 1.0 - a * r2;
+        const double t_den = a - r2;
+        num_nyq = a_sq * (t_num * t_num + mid_term);
+        den_nyq = t_den * t_den + mid_term;
+        B0 = A0;
     } else {
-        return make_second_order_stage(g0 / sqrt_a, k, 1.0, k * (a - 1.0), a_sq - 1.0);
+        const double t_num = a - r2;
+        const double t_den = 1.0 - a * r2;
+        num_nyq = a_sq * (t_num * t_num + mid_term);
+        den_nyq = t_den * t_den + mid_term;
+        B0 = A0 * a_sq * a_sq;
     }
+
+    const double B1 = A1 * (num_nyq / fmax(den_nyq, 1e-30));
+    const double D_w0 = A0 * phi0 + A1 * phi1 + A2 * phi2;
+    const double B2 = (a_sq * D_w0 - B0 * phi0 - B1 * phi1) / phi2;
+
+    const double sB0 = sqrt(fmax(B0, 0.0));
+    const double sB1 = sqrt(fmax(B1, 0.0));
+    const double W = 0.5 * (sB0 + sB1);
+    const double disc = sqrt(fmax(W * W + B2, 0.0));
+
+    double b0 = 0.5 * (W + disc);
+    double b1 = 0.5 * (sB0 - sB1);
+    double b2 = 0.5 * (W - disc);
+
+    if (invert && !invert_biquad(&b0, &b1, &b2, &a1, &a2)) {
+        return make_identity_stage();
+    }
+    return biquad2_to_svf(b0, b1, b2, a1, a2);
+}
+
+/// Dual boost/cut Vicanek (2016) matched Bell (Peaking) filter (Zero Latency).
+static SVFStage design_matched_bell(double w0, double q, double gain_db) {
+    if (fabs(gain_db) < 1e-6) {
+        return make_identity_stage();
+    }
+    if (w0 < 1e-4) {
+        const double g0 = tan(0.5 * w0);
+        const double a = pow(10.0, gain_db * 0.025);
+        const double k = 1.0 / (q * a);
+        return make_second_order_stage(g0, k, 1.0, k * (a * a - 1.0), 0.0);
+    }
+
+    const bool is_cut = gain_db < 0.0;
+    const double g_pos = fabs(gain_db);
+    const double G = pow(10.0, g_pos * 0.05);
+    const double A = sqrt(G);
+
+    double a1 = 0.0, a2 = 0.0;
+    vicanek_poles(w0, q * A, &a1, &a2);
+
+    const double A0 = (1.0 + a1 + a2) * (1.0 + a1 + a2);
+    const double A1 = (1.0 - a1 + a2) * (1.0 - a1 + a2);
+    const double A2 = -4.0 * a2;
+
+    const double s = sin(0.5 * w0);
+    const double phi1 = s * s;
+    const double phi0 = 1.0 - phi1;
+    const double phi2 = 4.0 * phi0 * phi1;
+
+    const double r = M_PI / w0;
+    const double u = 1.0 - r * r;
+    const double u2 = u * u;
+    const double num_nyq = u2 + (A * r / q) * (A * r / q);
+    const double den_nyq = u2 + (r / (A * q)) * (r / (A * q));
+
+    const double B0 = A0;
+    const double B1 = A1 * (num_nyq / fmax(den_nyq, 1e-30));
+    const double D_w0 = A0 * phi0 + A1 * phi1 + A2 * phi2;
+    const double B2 = (G * G * D_w0 - B0 * phi0 - B1 * phi1) / phi2;
+
+    const double sB0 = sqrt(fmax(B0, 0.0));
+    const double sB1 = sqrt(fmax(B1, 0.0));
+    const double W = 0.5 * (sB0 + sB1);
+    const double disc = sqrt(fmax(W * W + B2, 0.0));
+
+    double b0 = 0.5 * (W + disc);
+    double b1 = 0.5 * (sB0 - sB1);
+    double b2 = 0.5 * (W - disc);
+
+    if (is_cut && !invert_biquad(&b0, &b1, &b2, &a1, &a2)) {
+        return make_identity_stage();
+    }
+    return biquad2_to_svf(b0, b1, b2, a1, a2);
 }
 
 /// Designs a multi-stage Butterworth cascade for High Pass / Low Pass filters (6..48 dB/oct).
-static uint32_t design_cut_cascade(bool is_high_pass, SysEQSlope slope, double g0, double user_q, SVFStage *out_stages) {
+static uint32_t design_cut_cascade(bool is_high_pass, SysEQSlope slope, double w0, double user_q, SVFStage *out_stages) {
     const int order = (int)slope; // 1, 2, 3, 4, 6, 8
     uint32_t count = 0;
 
     if (order == 1) {
-        out_stages[count++] = design_first_order_cut(is_high_pass, g0);
+        out_stages[count++] = design_first_order_cut(is_high_pass, w0);
         return count;
     }
 
     if (order == 2) {
-        out_stages[count++] = design_second_order_cut(is_high_pass, g0, user_q);
+        out_stages[count++] = design_second_order_cut(is_high_pass, w0, user_q);
         return count;
     }
 
     if (order % 2 == 1) {
-        out_stages[count++] = design_first_order_cut(is_high_pass, g0);
+        out_stages[count++] = design_first_order_cut(is_high_pass, w0);
     }
 
     const int biquad_count = order / 2;
@@ -270,7 +531,7 @@ static uint32_t design_cut_cascade(bool is_high_pass, SysEQSlope slope, double g
         if (k == 0) {
             q_stage = clamp_d(q_stage * q_scale, SYSEQ_MIN_Q, SYSEQ_INTERNAL_MAX_Q);
         }
-        out_stages[count++] = design_second_order_cut(is_high_pass, g0, q_stage);
+        out_stages[count++] = design_second_order_cut(is_high_pass, w0, q_stage);
     }
     return count;
 }
@@ -278,7 +539,7 @@ static uint32_t design_cut_cascade(bool is_high_pass, SysEQSlope slope, double g
 /// Designs a maximally-flat Butterworth shelf cascade (6..48 dB/oct).
 /// Distributes gain proportionally to each section's order (G/N for 1st-order, 2G/N for 2nd-order)
 /// so both even and odd (18 dB/oct) orders share a common pole/zero radius r = G^(1/(2N)).
-static uint32_t design_shelf_cascade(bool is_high_shelf, SysEQSlope slope, double g0, double user_q, double gain_db, SVFStage *out_stages) {
+static uint32_t design_shelf_cascade(bool is_high_shelf, SysEQSlope slope, double w0, double user_q, double gain_db, SVFStage *out_stages) {
     if (fabs(gain_db) < 1e-6) {
         out_stages[0] = make_identity_stage();
         return 1;
@@ -286,11 +547,11 @@ static uint32_t design_shelf_cascade(bool is_high_shelf, SysEQSlope slope, doubl
 
     const int order = (int)slope;
     if (order == 1) {
-        out_stages[0] = design_first_order_shelf(is_high_shelf, g0, gain_db);
+        out_stages[0] = design_first_order_shelf(is_high_shelf, w0, gain_db);
         return 1;
     }
     if (order == 2) {
-        out_stages[0] = design_second_order_shelf(is_high_shelf, g0, user_q, gain_db);
+        out_stages[0] = design_second_order_shelf(is_high_shelf, w0, user_q, gain_db);
         return 1;
     }
 
@@ -301,7 +562,7 @@ static uint32_t design_shelf_cascade(bool is_high_shelf, SysEQSlope slope, doubl
 
     uint32_t count = 0;
     if (has_first_order) {
-        out_stages[count++] = design_first_order_shelf(is_high_shelf, g0, first_order_gain);
+        out_stages[count++] = design_first_order_shelf(is_high_shelf, w0, first_order_gain);
     }
 
     const double q_scale = user_q * M_SQRT2;
@@ -311,7 +572,7 @@ static uint32_t design_shelf_cascade(bool is_high_shelf, SysEQSlope slope, doubl
         if (k == 0) {
             q_stage = clamp_d(q_stage * q_scale, SYSEQ_MIN_Q, SYSEQ_INTERNAL_MAX_Q);
         }
-        out_stages[count++] = design_second_order_shelf(is_high_shelf, g0, q_stage, biquad_gain);
+        out_stages[count++] = design_second_order_shelf(is_high_shelf, w0, q_stage, biquad_gain);
     }
     return count;
 }
@@ -327,33 +588,26 @@ static uint32_t design_band_stages(SysEQBandParams band, double sample_rate, SVF
     const double q = clamp_d(band.q, SYSEQ_MIN_Q, SYSEQ_MAX_Q);
     const double gain_db = clamp_d(band.gain_db, SYSEQ_MIN_GAIN_DB, SYSEQ_MAX_GAIN_DB);
     const double w0 = 2.0 * M_PI * freq / sample_rate;
-    const double g0 = tan(0.5 * w0);
 
     switch (band.type) {
-        case SYSEQ_FILTER_BELL: {
-            if (fabs(gain_db) < 1e-6) {
-                out_stages[0] = make_identity_stage();
-                return 1;
-            }
-            const double a = pow(10.0, gain_db * 0.025);
-            const double k = 1.0 / (q * a);
-            out_stages[0] = make_second_order_stage(g0, k, 1.0, k * (a * a - 1.0), 0.0);
+        case SYSEQ_FILTER_BELL:
+            out_stages[0] = design_matched_bell(w0, q, gain_db);
             return 1;
-        }
 
         case SYSEQ_FILTER_LOW_SHELF:
-            return design_shelf_cascade(false, band.slope, g0, q, gain_db, out_stages);
+            return design_shelf_cascade(false, band.slope, w0, q, gain_db, out_stages);
 
         case SYSEQ_FILTER_HIGH_SHELF:
-            return design_shelf_cascade(true, band.slope, g0, q, gain_db, out_stages);
+            return design_shelf_cascade(true, band.slope, w0, q, gain_db, out_stages);
 
         case SYSEQ_FILTER_LOW_CUT:
-            return design_cut_cascade(true, band.slope, g0, q, out_stages);
+            return design_cut_cascade(true, band.slope, w0, q, out_stages);
 
         case SYSEQ_FILTER_HIGH_CUT:
-            return design_cut_cascade(false, band.slope, g0, q, out_stages);
+            return design_cut_cascade(false, band.slope, w0, q, out_stages);
 
         case SYSEQ_FILTER_NOTCH: {
+            const double g0 = tan(0.5 * w0);
             const double k = 1.0 / q;
             out_stages[0] = make_second_order_stage(g0, k, 1.0, -k, 0.0);
             return 1;
@@ -364,8 +618,8 @@ static uint32_t design_band_stages(SysEQBandParams band, double sample_rate, SVF
                 out_stages[0] = make_identity_stage();
                 return 1;
             }
-            // Shift a High Shelf of +gain_db down by gain_db/2 so pivot at f0 is 0 dB.
-            SVFStage hs = design_second_order_shelf(true, g0, q, gain_db);
+            // Shift a matched High Shelf of +gain_db down by gain_db/2 so pivot at f0 is 0 dB.
+            SVFStage hs = design_second_order_shelf(true, w0, q, gain_db);
             const double inv_a = pow(10.0, -gain_db * 0.025);
             hs.m0 *= inv_a;
             hs.m1 *= inv_a;

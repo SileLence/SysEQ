@@ -136,7 +136,7 @@ struct EQGraphView: View {
                 if marqueeRect == nil,
                    let activeReadoutID = draggingBandID ?? hoveredBandID,
                    let band = store.configuration.bands.first(where: { $0.id == activeReadoutID }) {
-                    nodeTooltip(for: band, space: space)
+                    NodeTooltipView(band: band, space: space)
                 }
             }
             .coordinateSpace(name: "eqGraph")
@@ -248,14 +248,44 @@ struct EQGraphView: View {
         }
         return space.y(forGainDb: 0.0)
     }
+}
 
-    private func nodeTooltip(for band: EQBand, space: EQCoordinateSpace) -> some View {
+// MARK: - Dynamic Edge-Clamped Node Tooltip
+
+private struct TooltipSizePreferenceKey: PreferenceKey {
+    static var defaultValue: CGSize = .zero
+    static func reduce(value: inout CGSize, nextValue: () -> CGSize) {
+        let next = nextValue()
+        if next.width > 0 && next.height > 0 {
+            value = next
+        }
+    }
+}
+
+private struct NodeTooltipView: View {
+    let band: EQBand
+    let space: EQCoordinateSpace
+
+    @State private var measuredSize: CGSize = .zero
+
+    var body: some View {
         let nodeX = space.x(for: band.frequencyHz)
-        let nodeY = Self.nodeY(for: band, space: space)
-        let xOffset: CGFloat = nodeX > space.size.width * 0.72 ? -96 : 96
-        let yOffset: CGFloat = nodeY < 48 ? 28 : -28
+        let nodeY = EQGraphView.nodeY(for: band, space: space)
+        let effectiveSize = measuredSize.width > 0 ? measuredSize : CGSize(width: 280, height: 26)
+        let halfW = effectiveSize.width * 0.5
+        let halfH = effectiveSize.height * 0.5
+        let edgeMargin: CGFloat = 10
 
-        return HStack(spacing: 8) {
+        let minX = min(halfW + edgeMargin, space.size.width * 0.5)
+        let maxX = max(minX, space.size.width - halfW - edgeMargin)
+        let clampedX = nodeX.clamped(to: minX...maxX)
+
+        let preferredY = nodeY < (halfH + 34) ? (nodeY + halfH + 20) : (nodeY - halfH - 20)
+        let minY = min(halfH + edgeMargin, space.size.height * 0.5)
+        let maxY = max(minY, space.size.height - halfH - edgeMargin)
+        let clampedY = preferredY.clamped(to: minY...maxY)
+
+        HStack(spacing: 8) {
             Text(EQPalette.formatFrequency(band.frequencyHz))
             if band.type.supportsGain {
                 Text("•")
@@ -278,14 +308,22 @@ struct EQGraphView: View {
             }
         }
         .font(.system(size: 11, weight: .medium, design: .monospaced))
+        .fixedSize()
         .padding(.horizontal, 10)
         .padding(.vertical, 5)
         .background(.ultraThinMaterial, in: Capsule())
         .overlay(Capsule().strokeBorder(Color.white.opacity(0.15), lineWidth: 0.8))
-        .position(
-            x: (nodeX + xOffset).clamped(to: 105...max(105, space.size.width - 105)),
-            y: (nodeY + yOffset).clamped(to: 20...max(20, space.size.height - 20))
+        .background(
+            GeometryReader { proxy in
+                Color.clear.preference(key: TooltipSizePreferenceKey.self, value: proxy.size)
+            }
         )
+        .onPreferenceChange(TooltipSizePreferenceKey.self) { newSize in
+            if abs(newSize.width - measuredSize.width) > 0.5 || abs(newSize.height - measuredSize.height) > 0.5 {
+                measuredSize = newSize
+            }
+        }
+        .position(x: clampedX, y: clampedY)
         .allowsHitTesting(false)
     }
 }
@@ -317,11 +355,12 @@ private struct EQGridCanvas: View, Equatable {
                 lineWidth: isMajor ? 1.0 : 0.5
             )
 
-            if let label = item.label, x > 14, x < size.width - 18 {
+            if let label = item.label, x > 8, x < size.width - 8 {
+                let labelX = x.clamped(to: 14...max(14, size.width - 16))
                 let text = Text(label)
                     .font(.system(size: 10, weight: .medium, design: .rounded))
                     .foregroundColor(.white.opacity(0.38))
-                context.draw(text, at: CGPoint(x: x, y: size.height - 10), anchor: .center)
+                context.draw(text, at: CGPoint(x: labelX, y: size.height - 10), anchor: .center)
             }
         }
 
@@ -492,7 +531,10 @@ private struct EQBandNodeView: View {
                 Text(band.channelMode == .left ? "L" : "R")
                     .font(.system(size: 9, weight: .bold))
                     .foregroundStyle(color)
-                    .offset(x: 13, y: -13)
+                    .offset(
+                        x: nodePos.x > space.size.width - 28 ? -13 : 13,
+                        y: nodePos.y < 24 ? 13 : -13
+                    )
             }
         }
         .frame(width: 34, height: 34)
@@ -923,7 +965,7 @@ private struct EQCurvesLayer: View, Equatable {
         for i in freqs.indices {
             let pt = CGPoint(
                 x: space.x(for: freqs[i]),
-                y: space.y(forGainDb: magnitudesDb[i])
+                y: space.unclampedY(forGainDb: magnitudesDb[i])
             )
             if i == 0 {
                 path.move(to: pt)
