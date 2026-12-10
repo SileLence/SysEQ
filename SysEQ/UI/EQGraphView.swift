@@ -364,6 +364,7 @@ private struct EQGridCanvas: View, Equatable {
             }
         }
 
+        let dbLabelX = space.x(for: EQConstraints.minFrequencyHz) + 6
         for db in space.scaleRange.gridStepsDb {
             let y = space.y(forGainDb: db)
             let isZero = (db == 0)
@@ -376,11 +377,11 @@ private struct EQGridCanvas: View, Equatable {
                 lineWidth: isZero ? 1.2 : 0.75
             )
 
-            let labelStr = db == 0 ? "0 dB" : String(format: "%+.0f", db)
+            let labelStr = db == 0 ? " 0 dB" : String(format: "%+.0f", db)
             let text = Text(labelStr)
                 .font(.system(size: 10, weight: .medium, design: .monospaced))
                 .foregroundColor(.white.opacity(isZero ? 0.50 : 0.35))
-            context.draw(text, at: CGPoint(x: 8, y: y - 7), anchor: .leading)
+            context.draw(text, at: CGPoint(x: dbLabelX, y: y - 7), anchor: .leading)
         }
     }
 }
@@ -425,10 +426,11 @@ private struct GraphCursorOverlay: View {
                     y: max(14, space.size.height - 13)
                 )
 
-            // Gain readout along left axis
+            // Gain readout along left axis (aligned right of the 20 Hz grid line)
+            let gainBadgeX = max(36, space.x(for: EQConstraints.minFrequencyHz) + 34)
             axisBadge(EQPalette.formatGain(gain))
                 .position(
-                    x: 36,
+                    x: gainBadgeX,
                     y: clampedY.clamped(to: 14...max(14, space.size.height - 30))
                 )
         }

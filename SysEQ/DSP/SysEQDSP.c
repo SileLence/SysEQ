@@ -30,6 +30,36 @@
 #define SYSEQ_MIX_RAMP_TIME_SEC 0.005
 #define SYSEQ_DIRTY_BIT 0x4u
 #define SYSEQ_INDEX_MASK 0x3u
+#define SYSEQ_OVERSAMPLE_THRESHOLD_HZ 88200.0
+#define SYSEQ_OS_BRANCH_STAGES 5
+
+/// Elliptic polyphase IIR half-band allpass coefficients (order 21 = 5+5 1st-order allpass stages,
+/// transition bandwidth 0.03 * fs_2x):
+/// - Passband flat (< 1e-10 dB ripple) up to 20.73 kHz @ 44.1 kHz and 22.56 kHz @ 48 kHz
+/// - Stopband attenuation -114.1 dB per stage (-228 dB round-trip)
+/// - Minimum-phase IIR (0 buffering latency, ~4 samples impulse peak)
+static const double kHalfBandC0[SYSEQ_OS_BRANCH_STAGES] = {
+    0.031327113221688414,
+    0.24130607206862273,
+    0.51460710485232020,
+    0.73900996936994756,
+    0.89951280359686170
+};
+
+static const double kHalfBandC1[SYSEQ_OS_BRANCH_STAGES] = {
+    0.11795078693713304,
+    0.37952613508816274,
+    0.63572998702893679,
+    0.82556224488475549,
+    0.96672508776087929
+};
+
+typedef struct {
+    double up0[SYSEQ_OS_BRANCH_STAGES];
+    double up1[SYSEQ_OS_BRANCH_STAGES];
+    double dn0[SYSEQ_OS_BRANCH_STAGES];
+    double dn1[SYSEQ_OS_BRANCH_STAGES];
+} HalfBandOversampler;
 
 /// Cytomic Linear Trapezoidal Integrated State Variable Filter (TPT SVF) stage.
 /// Executes Vicanek (2016) analog-matched zero-latency transfer functions while
@@ -93,9 +123,14 @@ struct SysEQEngine {
 
     // Audio-thread-only runtime state
     double sample_rate;
+    double processing_sample_rate;
+    bool oversample_2x;
     double param_smooth_coeff;
     double gain_smooth_coeff;
     double mix_ramp_step;
+
+    HalfBandOversampler os_l;
+    HalfBandOversampler os_r;
 
     BandRuntime bands[SYSEQ_RUNTIME_SLOTS];
 
@@ -105,6 +140,14 @@ struct SysEQEngine {
     double target_wet_mix;
     bool states_cleared_for_bypass;
 };
+
+static inline bool should_oversample(double sample_rate) {
+    return isfinite(sample_rate) && sample_rate > 1000.0 && sample_rate < SYSEQ_OVERSAMPLE_THRESHOLD_HZ;
+}
+
+static inline double effective_processing_sample_rate(double sample_rate) {
+    return should_oversample(sample_rate) ? (sample_rate * 2.0) : sample_rate;
+}
 
 static inline double sanitize_finite(double value, double fallback) {
     return isfinite(value) ? value : fallback;
@@ -673,12 +716,47 @@ static inline double process_svf_stage(double x, const SVFStage *st, SVFState *s
     return y;
 }
 
+static inline double process_allpass_branch(double x, const double *coeffs, double *state) {
+    double v = x;
+    for (int i = 0; i < SYSEQ_OS_BRANCH_STAGES; ++i) {
+        const double c = coeffs[i];
+        const double y = c * v + state[i];
+        state[i] = flush_denormal(v - c * y);
+        v = y;
+    }
+    return v;
+}
+
+static inline void upsample_2x(HalfBandOversampler *os, double x, double *out_even, double *out_odd) {
+    *out_even = process_allpass_branch(x, kHalfBandC0, os->up0);
+    *out_odd = process_allpass_branch(x, kHalfBandC1, os->up1);
+}
+
+static inline double downsample_2x(HalfBandOversampler *os, double even_in, double odd_in) {
+    const double b0 = process_allpass_branch(odd_in, kHalfBandC0, os->dn0);
+    const double b1 = process_allpass_branch(even_in, kHalfBandC1, os->dn1);
+    return 0.5 * (b0 + b1);
+}
+
+static void clear_oversampler_states(SysEQEngine *engine) {
+    memset(&engine->os_l, 0, sizeof(engine->os_l));
+    memset(&engine->os_r, 0, sizeof(engine->os_r));
+}
+
 static void update_smoothing_coeffs(SysEQEngine *engine) {
-    const double sr = engine->sample_rate;
-    engine->param_smooth_coeff = 1.0 - exp(-(double)SYSEQ_SMOOTH_BLOCK_FRAMES / (SYSEQ_PARAM_SMOOTH_TIME_SEC * sr));
-    engine->gain_smooth_coeff = 1.0 - exp(-1.0 / (SYSEQ_GAIN_SMOOTH_TIME_SEC * sr));
-    const double ramp_samples = SYSEQ_MIX_RAMP_TIME_SEC * sr;
+    const double base_sr = engine->sample_rate;
+    const double proc_sr = engine->processing_sample_rate;
+    engine->param_smooth_coeff = 1.0 - exp(-(double)SYSEQ_SMOOTH_BLOCK_FRAMES / (SYSEQ_PARAM_SMOOTH_TIME_SEC * base_sr));
+    engine->gain_smooth_coeff = 1.0 - exp(-1.0 / (SYSEQ_GAIN_SMOOTH_TIME_SEC * proc_sr));
+    const double ramp_samples = SYSEQ_MIX_RAMP_TIME_SEC * proc_sr;
     engine->mix_ramp_step = ramp_samples > 1.0 ? (1.0 / ramp_samples) : 1.0;
+}
+
+static void configure_engine_sample_rate(SysEQEngine *engine, double sample_rate) {
+    engine->sample_rate = sample_rate;
+    engine->oversample_2x = should_oversample(sample_rate);
+    engine->processing_sample_rate = effective_processing_sample_rate(sample_rate);
+    update_smoothing_coeffs(engine);
 }
 
 static void clear_band_states(BandRuntime *rt) {
@@ -738,13 +816,13 @@ static BandRuntime *allocate_runtime_slot(SysEQEngine *engine) {
 
 static void apply_snapshot_on_audio_thread(SysEQEngine *engine, const SysEQSnapshot *snap) {
     if (fabs(snap->sample_rate - engine->sample_rate) > 0.5) {
-        engine->sample_rate = snap->sample_rate;
-        update_smoothing_coeffs(engine);
+        configure_engine_sample_rate(engine, snap->sample_rate);
+        clear_oversampler_states(engine);
         for (uint32_t i = 0; i < SYSEQ_RUNTIME_SLOTS; ++i) {
             BandRuntime *rt = &engine->bands[i];
             if (rt->in_use && rt->current.enabled) {
                 clear_band_states(rt);
-                rt->stage_count = design_band_stages(rt->current, engine->sample_rate, rt->stages);
+                rt->stage_count = design_band_stages(rt->current, engine->processing_sample_rate, rt->stages);
                 clear_unused_stage_states(rt, rt->stage_count);
             }
         }
@@ -776,7 +854,7 @@ static void apply_snapshot_on_audio_thread(SysEQEngine *engine, const SysEQSnaps
                     rt->has_pending_topology = false;
                     rt->smoothing = false;
                     clear_band_states(rt);
-                    rt->stage_count = design_band_stages(rt->current, engine->sample_rate, rt->stages);
+                    rt->stage_count = design_band_stages(rt->current, engine->processing_sample_rate, rt->stages);
                     clear_unused_stage_states(rt, rt->stage_count);
                     rt->target_mix = target.enabled ? 1.0 : 0.0;
                 } else {
@@ -794,7 +872,7 @@ static void apply_snapshot_on_audio_thread(SysEQEngine *engine, const SysEQSnaps
                     rt->current = target;
                     rt->smoothing = false;
                     clear_band_states(rt);
-                    rt->stage_count = design_band_stages(rt->current, engine->sample_rate, rt->stages);
+                    rt->stage_count = design_band_stages(rt->current, engine->processing_sample_rate, rt->stages);
                     clear_unused_stage_states(rt, rt->stage_count);
                 } else if (target.enabled) {
                     rt->current.enabled = true;
@@ -819,7 +897,7 @@ static void apply_snapshot_on_audio_thread(SysEQEngine *engine, const SysEQSnaps
             fresh->states_cleared = true;
             fresh->current_mix = 0.0;
             fresh->target_mix = target.enabled ? 1.0 : 0.0;
-            fresh->stage_count = design_band_stages(fresh->current, engine->sample_rate, fresh->stages);
+            fresh->stage_count = design_band_stages(fresh->current, engine->processing_sample_rate, fresh->stages);
             clear_unused_stage_states(fresh, fresh->stage_count);
         }
     }
@@ -857,6 +935,7 @@ static void apply_pending_reset_on_audio_thread(SysEQEngine *engine) {
         return;
     }
     engine->reset_applied_gen = req;
+    clear_oversampler_states(engine);
 
     for (uint32_t i = 0; i < SYSEQ_RUNTIME_SLOTS; ++i) {
         BandRuntime *rt = &engine->bands[i];
@@ -879,7 +958,7 @@ static void apply_pending_reset_on_audio_thread(SysEQEngine *engine) {
         rt->smoothing = false;
         rt->target_mix = rt->target.enabled ? 1.0 : 0.0;
         rt->current_mix = rt->target_mix;
-        rt->stage_count = design_band_stages(rt->current, engine->sample_rate, rt->stages);
+        rt->stage_count = design_band_stages(rt->current, engine->processing_sample_rate, rt->stages);
         clear_unused_stage_states(rt, rt->stage_count);
     }
 
@@ -932,7 +1011,7 @@ static void step_band_smoothing(SysEQEngine *engine, uint32_t chunk_frames) {
             rt->smoothing = false;
         }
 
-        const uint32_t new_stages = design_band_stages(rt->current, engine->sample_rate, rt->stages);
+        const uint32_t new_stages = design_band_stages(rt->current, engine->processing_sample_rate, rt->stages);
         if (new_stages < rt->stage_count) {
             clear_unused_stage_states(rt, new_stages);
         }
@@ -993,7 +1072,7 @@ static inline void process_sample_pair(SysEQEngine *engine, double dry_l, double
                     rt->has_pending_topology = false;
                     rt->smoothing = false;
                     clear_band_states(rt);
-                    rt->stage_count = design_band_stages(rt->current, engine->sample_rate, rt->stages);
+                    rt->stage_count = design_band_stages(rt->current, engine->processing_sample_rate, rt->stages);
                     clear_unused_stage_states(rt, rt->stage_count);
                     rt->target_mix = rt->target.enabled ? 1.0 : 0.0;
                     if (rt->target_mix <= 0.0) {
@@ -1073,13 +1152,12 @@ SysEQEngine *syseq_engine_create(double sample_rate) {
     }
 
     const double safe_sr = (isfinite(sample_rate) && sample_rate > 1000.0) ? sample_rate : 48000.0;
-    engine->sample_rate = safe_sr;
     engine->current_preamp_linear = 1.0;
     engine->target_preamp_linear = 1.0;
     engine->current_wet_mix = 1.0;
     engine->target_wet_mix = 1.0;
     engine->states_cleared_for_bypass = false;
-    update_smoothing_coeffs(engine);
+    configure_engine_sample_rate(engine, safe_sr);
 
     for (int i = 0; i < 3; ++i) {
         engine->slots[i].sample_rate = safe_sr;
@@ -1192,13 +1270,38 @@ static inline void process_stereo_strided(
         const uint32_t chunk = remaining > SYSEQ_SMOOTH_BLOCK_FRAMES ? SYSEQ_SMOOTH_BLOCK_FRAMES : remaining;
         step_band_smoothing(engine, chunk);
 
-        for (uint32_t i = 0; i < chunk; ++i) {
-            const uint32_t idx = (offset + i) * stride;
-            double out_l = 0.0;
-            double out_r = 0.0;
-            process_sample_pair(engine, (double)left[idx], (double)right[idx], &out_l, &out_r);
-            left[idx] = (float)out_l;
-            right[idx] = (float)out_r;
+        if (engine->oversample_2x) {
+            for (uint32_t i = 0; i < chunk; ++i) {
+                const uint32_t idx = (offset + i) * stride;
+                double dry_l = (double)left[idx];
+                double dry_r = (double)right[idx];
+                if (!isfinite(dry_l)) dry_l = 0.0;
+                if (!isfinite(dry_r)) dry_r = 0.0;
+
+                double l_even = 0.0, l_odd = 0.0;
+                double r_even = 0.0, r_odd = 0.0;
+                upsample_2x(&engine->os_l, dry_l, &l_even, &l_odd);
+                upsample_2x(&engine->os_r, dry_r, &r_even, &r_odd);
+
+                double wl_even = 0.0, wr_even = 0.0;
+                double wl_odd = 0.0, wr_odd = 0.0;
+                process_sample_pair(engine, l_even, r_even, &wl_even, &wr_even);
+                process_sample_pair(engine, l_odd, r_odd, &wl_odd, &wr_odd);
+
+                const double out_l = downsample_2x(&engine->os_l, wl_even, wl_odd);
+                const double out_r = downsample_2x(&engine->os_r, wr_even, wr_odd);
+                left[idx] = (float)(isfinite(out_l) ? out_l : 0.0);
+                right[idx] = (float)(isfinite(out_r) ? out_r : 0.0);
+            }
+        } else {
+            for (uint32_t i = 0; i < chunk; ++i) {
+                const uint32_t idx = (offset + i) * stride;
+                double out_l = 0.0;
+                double out_r = 0.0;
+                process_sample_pair(engine, (double)left[idx], (double)right[idx], &out_l, &out_r);
+                left[idx] = (float)out_l;
+                right[idx] = (float)out_r;
+            }
         }
 
         offset += chunk;
@@ -1278,6 +1381,7 @@ void syseq_compute_channel_magnitude_response(
     }
 
     const double safe_sr = (isfinite(sample_rate) && sample_rate > 1000.0) ? sample_rate : 48000.0;
+    const double proc_sr = effective_processing_sample_rate(safe_sr);
     if (global.bypassed) {
         for (uint32_t p = 0; p < point_count; ++p) {
             out_magnitudes_db[p] = 0.0;
@@ -1294,7 +1398,7 @@ void syseq_compute_channel_magnitude_response(
     for (uint32_t b = 0; b < count; ++b) {
         const SysEQBandParams clean = sanitize_band(bands[b]);
         if (band_applies_to_channel(clean.channel_mode, channel)) {
-            stage_counts[b] = design_band_stages(clean, safe_sr, all_stages[b]);
+            stage_counts[b] = design_band_stages(clean, proc_sr, all_stages[b]);
         } else {
             stage_counts[b] = 0;
         }
@@ -1303,8 +1407,8 @@ void syseq_compute_channel_magnitude_response(
     const double preamp_db = clamp_d(sanitize_finite(global.preamp_db, 0.0), SYSEQ_MIN_PREAMP_DB, SYSEQ_MAX_PREAMP_DB);
 
     for (uint32_t p = 0; p < point_count; ++p) {
-        const double f = clamp_d(sanitize_finite(frequencies_hz[p], 1000.0), 1.0, 0.499 * safe_sr);
-        const double tan_half_w = tan(M_PI * f / safe_sr);
+        const double f = clamp_d(sanitize_finite(frequencies_hz[p], 1000.0), 1.0, 0.499 * proc_sr);
+        const double tan_half_w = tan(M_PI * f / proc_sr);
 
         double total_db = preamp_db;
         for (uint32_t b = 0; b < count; ++b) {

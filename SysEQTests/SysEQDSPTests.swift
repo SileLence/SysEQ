@@ -693,11 +693,22 @@ final class SysEQDSPTests: XCTestCase {
             frequenciesHz: [20_000.0, 10_000.0, 5_000.0]
         )
 
-        // Both hit exact -3.01 dB at cutoff and match symmetrically 1 & 2 octaves into the passband.
+        // Both hit exact -3.01 dB at cutoff and match symmetrically 1 & 2 octaves into the passband (2x OS eliminates Nyquist cramping).
         XCTAssertEqual(lcMags[0], -3.01, accuracy: 0.05)
         XCTAssertEqual(hcMags[0], -3.01, accuracy: 0.05)
-        XCTAssertEqual(hcMags[1], lcMags[1], accuracy: 0.25)
-        XCTAssertEqual(hcMags[2], lcMags[2], accuracy: 0.1)
+        XCTAssertEqual(hcMags[1], lcMags[1], accuracy: 0.05)
+        XCTAssertEqual(hcMags[2], lcMags[2], accuracy: 0.02)
+
+        // Verify High Cut 12 dB/oct @ 20 kHz keeps falling smoothly past 20 kHz with no Nyquist flattening.
+        let highCut12 = EQBand(type: .highCut, frequencyHz: 20_000.0, q: EQConstraints.defaultQ, slope: .db12)
+        let hc12Mags = EQDSPProcessor.bandMagnitudeResponse(
+            for: highCut12,
+            sampleRate: defaultSampleRate,
+            frequenciesHz: [20_000.0, 22_000.0, 22_700.0]
+        )
+        XCTAssertEqual(hc12Mags[0], -3.010, accuracy: 0.02)
+        XCTAssertEqual(hc12Mags[1], -3.917, accuracy: 0.05)
+        XCTAssertEqual(hc12Mags[2], -4.248, accuracy: 0.05)
 
         // All Butterworth slopes (6..48 dB/oct) at 20 kHz have exact -3.01 dB cutoff and zero passband bump.
         let passbandProbes = [100.0, 1000.0, 5000.0, 10_000.0, 15_000.0, 18_000.0, 20_000.0]
@@ -714,13 +725,44 @@ final class SysEQDSPTests: XCTestCase {
             }
         }
 
-        // Verify audio-thread processing matches the predicted matched-filter curve at 10 kHz and 20 kHz.
+        // Verify audio-thread 2x oversampled processing matches the predicted curve up to 22 kHz on 48 kHz SR.
         let processor = EQDSPProcessor(sampleRate: defaultSampleRate)
-        processor.apply(EQConfiguration(bands: [highCut6]))
+        processor.apply(EQConfiguration(bands: [highCut12]))
         processor.reset()
-        XCTAssertEqual(measureSineGainDb(processor: processor, frequencyHz: 10_000.0), hcMags[1], accuracy: 0.1)
+        XCTAssertEqual(measureSineGainDb(processor: processor, frequencyHz: 20_000.0), hc12Mags[0], accuracy: 0.05)
         processor.reset()
-        XCTAssertEqual(measureSineGainDb(processor: processor, frequencyHz: 20_000.0), hcMags[0], accuracy: 0.1)
+        XCTAssertEqual(measureSineGainDb(processor: processor, frequencyHz: 22_000.0), hc12Mags[1], accuracy: 0.05)
+    }
+
+    func testOversamplingPassbandFlatnessAndHighSampleRateBypass() {
+        // 1. Flat EQ through 2x oversampler must have 0.0 dB passband across 20 Hz .. 20 kHz at 44.1 & 48 kHz.
+        for sr in [44_100.0, 48_000.0] {
+            let processor = EQDSPProcessor(sampleRate: sr)
+            processor.apply(EQConfiguration(bands: []))
+            for freq in [20.0, 1000.0, 10_000.0, 20_000.0] {
+                processor.reset()
+                let gain = measureSineGainDb(processor: processor, frequencyHz: freq, sampleRate: sr)
+                XCTAssertEqual(gain, 0.0, accuracy: 0.03, "Oversampler passband ripple at \(freq) Hz (\(sr) Hz SR)")
+            }
+        }
+
+        // 2. Live switching between 48 kHz (2x OS), 96 kHz (1x), 192 kHz (1x), and back to 48 kHz (2x OS).
+        let processor = EQDSPProcessor(sampleRate: 48_000.0)
+        let hc12 = EQBand(type: .highCut, frequencyHz: 20_000.0, q: EQConstraints.defaultQ, slope: .db12)
+        processor.apply(EQConfiguration(bands: [hc12]))
+
+        for sr in [48_000.0, 96_000.0, 192_000.0, 48_000.0] {
+            processor.setSampleRate(sr)
+            processor.reset()
+            let gainAt20k = measureSineGainDb(
+                processor: processor,
+                frequencyHz: 20_000.0,
+                sampleRate: sr,
+                warmupFrames: 16_384,
+                measureFrames: 16_384
+            )
+            XCTAssertEqual(gainAt20k, -3.01, accuracy: 0.08, "High Cut 20 kHz mismatch at \(sr) Hz")
+        }
     }
 
     func testMatchedBellAndHighShelfBoostCutDuality() {
