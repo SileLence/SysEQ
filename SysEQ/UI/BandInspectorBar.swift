@@ -220,7 +220,7 @@ struct BandInspectorBar: View {
                 scrollStep: 0.1,
                 stepTransform: Self.stepQ,
                 formatter: EQPalette.formatQ,
-                parser: EQPalette.parseDecibelInput,
+                parser: EQPalette.parseDecimalInput,
                 isDisabled: !band.supportsQ
             ) { newQ in
                 var updated = band

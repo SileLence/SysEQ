@@ -313,6 +313,9 @@ final class SysEQDSPTests: XCTestCase {
 
         XCTAssertEqual(EQPalette.parseFrequencyInput("1.24k"), 1240.0)
         XCTAssertEqual(EQPalette.parseDecibelInput("-4,3 dB"), -4.3)
+        XCTAssertEqual(EQCoordinateSpace.roundToTenth(-0.04).sign, .plus)
+        XCTAssertEqual(EQPalette.formatGain(-0.04), "+0.0 dB")
+        XCTAssertEqual(EQPalette.formatGain(-0.0), "+0.0 dB")
     }
 
     func testPersistenceRoundTrip() throws {

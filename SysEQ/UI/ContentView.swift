@@ -117,6 +117,10 @@ struct ContentView: View {
                 set: { store.audioEngine.selectedOutputDeviceUID = $0.isEmpty ? nil : $0 }
             )) {
                 Text("System Default").tag("")
+                if let selectedUID = store.audioEngine.selectedOutputDeviceUID,
+                   !store.audioEngine.availableOutputDevices.contains(where: { $0.uid == selectedUID }) {
+                    Text("Unavailable Device").tag(selectedUID)
+                }
                 ForEach(store.audioEngine.availableOutputDevices) { device in
                     Text(device.name).tag(device.uid)
                 }

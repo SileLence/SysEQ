@@ -455,9 +455,9 @@ static inline uint64_t resolve_slot_key(const SysEQBandParams *band, uint32_t in
     return ((uint64_t)(index + 1u)) | (1ULL << 63);
 }
 
-static BandRuntime *find_runtime_slot(SysEQEngine *engine, uint64_t key) {
+static BandRuntime *find_runtime_slot(SysEQEngine *engine, uint64_t key, const bool *matched) {
     for (uint32_t i = 0; i < SYSEQ_RUNTIME_SLOTS; ++i) {
-        if (engine->bands[i].in_use && engine->bands[i].slot_key == key) {
+        if (engine->bands[i].in_use && !matched[i] && engine->bands[i].slot_key == key) {
             return &engine->bands[i];
         }
     }
@@ -503,7 +503,7 @@ static void apply_snapshot_on_audio_thread(SysEQEngine *engine, const SysEQSnaps
     for (uint32_t i = 0; i < new_count; ++i) {
         const SysEQBandParams target = snap->bands[i];
         const uint64_t key = resolve_slot_key(&target, i);
-        BandRuntime *rt = find_runtime_slot(engine, key);
+        BandRuntime *rt = find_runtime_slot(engine, key, matched);
 
         if (rt != NULL) {
             const uint32_t slot_idx = (uint32_t)(rt - engine->bands);

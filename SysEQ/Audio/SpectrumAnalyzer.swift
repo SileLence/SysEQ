@@ -282,6 +282,9 @@ private final class ChannelSpectrumFFT {
 final class SpectrumAnalyzer: @unchecked Sendable {
     private let preFFT: ChannelSpectrumFFT
     private let postFFT: ChannelSpectrumFFT
+    /// Serializes consumer/control operations (`reset`, `setEnabled`, `sampleAndCompute`)
+    /// between `controlQueue` and `@MainActor`. Never acquired on the real-time audio thread.
+    private let consumerLock = NSLock()
 
     var tiltDbPerOctave: Double = 4.5
 
@@ -291,11 +294,15 @@ final class SpectrumAnalyzer: @unchecked Sendable {
     }
 
     func setEnabled(_ enabled: Bool) {
+        consumerLock.lock()
+        defer { consumerLock.unlock() }
         preFFT.setEnabled(enabled)
         postFFT.setEnabled(enabled)
     }
 
     func reset() {
+        consumerLock.lock()
+        defer { consumerLock.unlock() }
         preFFT.reset()
         postFFT.reset()
     }
@@ -312,6 +319,9 @@ final class SpectrumAnalyzer: @unchecked Sendable {
 
     /// Main-thread evaluation returning matched Pre and Post curves in dBFS.
     func sampleAndCompute(sampleRate: Double, frequenciesHz: [Double]) -> SpectrumFrame {
+        consumerLock.lock()
+        defer { consumerLock.unlock() }
+
         let now = ProcessInfo.processInfo.systemUptime
         // Drain both ring buffers back-to-back before running FFTs to minimize Pre/Post skew.
         preFFT.drainRingBuffer(now: now)

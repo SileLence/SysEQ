@@ -100,7 +100,8 @@ struct EQCoordinateSpace: Sendable {
     }
 
     static func roundToTenth(_ value: Double) -> Double {
-        (value * 10.0).rounded() / 10.0
+        let rounded = (value * 10.0).rounded() / 10.0
+        return rounded == 0 ? 0.0 : rounded
     }
 
     static let gridFrequenciesHz: [(hz: Double, label: String?)] = [
@@ -163,11 +164,20 @@ enum EQPalette {
     }
 
     static func formatGain(_ db: Double) -> String {
-        String(format: "%+.1f dB", db)
+        let normalized = abs(db) < 0.05 ? 0.0 : db
+        return String(format: "%+.1f dB", normalized)
     }
 
     static func formatQ(_ q: Double) -> String {
         q >= 10.0 ? String(format: "%.1f", q) : String(format: "%.2f", q)
+    }
+
+    static func parseDecimalInput(_ raw: String) -> Double? {
+        let cleaned = raw
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: ",", with: ".")
+        guard let value = Double(cleaned), value.isFinite else { return nil }
+        return value
     }
 
     static func parseDecibelInput(_ raw: String) -> Double? {
@@ -176,7 +186,8 @@ enum EQPalette {
             .replacingOccurrences(of: ",", with: ".")
             .replacingOccurrences(of: "dB", with: "", options: .caseInsensitive)
             .trimmingCharacters(in: .whitespaces)
-        return Double(cleaned)
+        guard let value = Double(cleaned), value.isFinite else { return nil }
+        return value
     }
 
     static func parseFrequencyInput(_ raw: String) -> Double? {
@@ -190,7 +201,8 @@ enum EQPalette {
             .replacingOccurrences(of: "hz", with: "")
             .replacingOccurrences(of: "k", with: "")
             .trimmingCharacters(in: .whitespaces)
-        guard let value = Double(numericPart) else { return nil }
-        return isKilo ? value * 1000.0 : value
+        guard let value = Double(numericPart), value.isFinite else { return nil }
+        let scaled = isKilo ? value * 1000.0 : value
+        return scaled.isFinite ? scaled : nil
     }
 }

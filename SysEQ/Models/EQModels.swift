@@ -152,11 +152,36 @@ struct EQBand: Identifiable, Equatable, Codable, Sendable {
         self.id = id
         self.enabled = enabled
         self.type = type
-        self.frequencyHz = frequencyHz.clamped(to: EQConstraints.minFrequencyHz...EQConstraints.maxFrequencyHz)
-        self.gainDb = gainDb.clamped(to: EQConstraints.minGainDb...EQConstraints.maxGainDb)
-        self.q = q.clamped(to: EQConstraints.minQ...EQConstraints.maxQ)
+        self.frequencyHz = (frequencyHz.isFinite ? frequencyHz : 1000.0)
+            .clamped(to: EQConstraints.minFrequencyHz...EQConstraints.maxFrequencyHz)
+        self.gainDb = (gainDb.isFinite ? gainDb : 0.0)
+            .clamped(to: EQConstraints.minGainDb...EQConstraints.maxGainDb)
+        self.q = (q.isFinite ? q : 1.0)
+            .clamped(to: EQConstraints.minQ...EQConstraints.maxQ)
         self.slope = slope
         self.channelMode = channelMode
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let id = try container.decode(UUID.self, forKey: .id)
+        let enabled = try container.decode(Bool.self, forKey: .enabled)
+        let type = try container.decode(EQFilterType.self, forKey: .type)
+        let frequencyHz = try container.decode(Double.self, forKey: .frequencyHz)
+        let gainDb = try container.decode(Double.self, forKey: .gainDb)
+        let q = try container.decode(Double.self, forKey: .q)
+        let slope = try container.decode(EQSlope.self, forKey: .slope)
+        let channelMode = try container.decode(EQChannelMode.self, forKey: .channelMode)
+        self.init(
+            id: id,
+            enabled: enabled,
+            type: type,
+            frequencyHz: frequencyHz,
+            gainDb: gainDb,
+            q: q,
+            slope: slope,
+            channelMode: channelMode
+        )
     }
 
     /// Stable non-zero 63-bit identifier derived from `UUID` so DSP tracks bands across array edits.
@@ -227,7 +252,16 @@ struct EQConfiguration: Equatable, Codable, Sendable {
     ) {
         self.bands = Array(bands.prefix(EQConstraints.maxBands))
         self.isBypassed = isBypassed
-        self.preampDb = preampDb.clamped(to: EQConstraints.minPreampDb...EQConstraints.maxPreampDb)
+        self.preampDb = (preampDb.isFinite ? preampDb : 0.0)
+            .clamped(to: EQConstraints.minPreampDb...EQConstraints.maxPreampDb)
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let bands = try container.decode([EQBand].self, forKey: .bands)
+        let isBypassed = try container.decode(Bool.self, forKey: .isBypassed)
+        let preampDb = try container.decode(Double.self, forKey: .preampDb)
+        self.init(bands: bands, isBypassed: isBypassed, preampDb: preampDb)
     }
 
     var cGlobalParams: SysEQGlobalParams {

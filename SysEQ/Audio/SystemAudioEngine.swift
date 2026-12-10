@@ -251,6 +251,7 @@ private final class CoreAudioTapPipeline: @unchecked Sendable {
     private let onDevicesChanged: @Sendable () -> Void
 
     private var active = false
+    private var waitingForPermission = false
     private var preferredOutputUID: String?
 
     private var tapID: AudioObjectID = .unknown
@@ -287,6 +288,7 @@ private final class CoreAudioTapPipeline: @unchecked Sendable {
                 return
             }
             self.active = true
+            self.waitingForPermission = false
             self.installSystemListeners()
             self.teardownPipeline()
             self.startPipeline()
@@ -307,6 +309,7 @@ private final class CoreAudioTapPipeline: @unchecked Sendable {
         let block: () -> Void = { [weak self] in
             guard let self else { return }
             self.active = false
+            self.waitingForPermission = false
             self.pendingRebuildWorkItem?.cancel()
             self.pendingRebuildWorkItem = nil
             self.removeSystemListeners()
@@ -397,19 +400,22 @@ private final class CoreAudioTapPipeline: @unchecked Sendable {
             var createdAggregateID: AudioObjectID = .unknown
             let aggStatus = AudioHardwareCreateAggregateDevice(aggregateDescription as CFDictionary, &createdAggregateID)
             guard aggStatus == noErr, createdAggregateID != .unknown else {
-                teardownPipeline()
                 throw CoreAudioError.osStatus(aggStatus, "AudioHardwareCreateAggregateDevice failed")
             }
             self.aggregateDeviceID = createdAggregateID
             self.activeOutputDeviceID = outputID
 
-            if let outFormat = try? createdAggregateID.readProperty(
-                selector: kAudioDevicePropertyStreamFormat,
-                scope: kAudioDevicePropertyScopeOutput,
+            if let outputStreams: [AudioStreamID] = try? createdAggregateID.readArrayProperty(
+                selector: kAudioDevicePropertyStreams,
+                scope: kAudioDevicePropertyScopeOutput
+            ), let firstStream = outputStreams.first,
+               let outVirtualFormat = try? firstStream.readProperty(
+                selector: kAudioStreamPropertyVirtualFormat,
+                scope: kAudioObjectPropertyScopeGlobal,
                 as: AudioStreamBasicDescription.self
-            ), !Self.isFloat32LinearPCM(outFormat) {
+            ), !Self.isFloat32LinearPCM(outVirtualFormat) {
                 throw CoreAudioError.unsupportedFormat(
-                    "Output format id=\(outFormat.mFormatID) flags=\(outFormat.mFormatFlags) bits=\(outFormat.mBitsPerChannel)"
+                    "Output virtual format id=\(outVirtualFormat.mFormatID) flags=\(outVirtualFormat.mFormatFlags) bits=\(outVirtualFormat.mBitsPerChannel)"
                 )
             }
 
@@ -456,7 +462,6 @@ private final class CoreAudioTapPipeline: @unchecked Sendable {
                 _ = context.handleIO(inInputData: inInputData, outOutputData: outOutputData)
             }
             guard ioStatus == noErr, let newIOProcID else {
-                teardownPipeline()
                 throw CoreAudioError.osStatus(ioStatus, "AudioDeviceCreateIOProcIDWithBlock failed")
             }
             self.ioProcID = newIOProcID
@@ -464,10 +469,10 @@ private final class CoreAudioTapPipeline: @unchecked Sendable {
             // 4. Start audio I/O.
             let startStatus = AudioDeviceStart(createdAggregateID, newIOProcID)
             guard startStatus == noErr else {
-                teardownPipeline()
                 throw CoreAudioError.osStatus(startStatus, "AudioDeviceStart failed")
             }
 
+            self.waitingForPermission = false
             installDeviceListeners(deviceID: outputID)
             onDevicesChanged()
             onStatusChange(.running(deviceName: outputName, sampleRate: sampleRate))
@@ -497,10 +502,12 @@ private final class CoreAudioTapPipeline: @unchecked Sendable {
     private func handleStartError(_ error: CoreAudioError) {
         if case .osStatus(let code, _) = error,
            code == OSStatus(kAudioHardwareIllegalOperationError) || code == -66748 {
+            waitingForPermission = true
             onStatusChange(.permissionRequired(
                 "Grant 'System Audio Recording Only' permission in System Settings → Privacy & Security."
             ))
         } else {
+            waitingForPermission = false
             onStatusChange(.error(error.localizedDescription))
         }
     }
@@ -563,7 +570,7 @@ private final class CoreAudioTapPipeline: @unchecked Sendable {
         removeSystemListeners()
 
         systemDefaultListener = addListener(on: .system, selector: kAudioHardwarePropertyDefaultOutputDevice) { [weak self] _, _ in
-            guard let self, self.active else { return }
+            guard let self, self.active, !self.waitingForPermission else { return }
             let usingFallbackDefault = self.preferredOutputUID.map { CoreAudioDeviceDiscovery.deviceID(forUID: $0) == nil } ?? true
             if usingFallbackDefault {
                 self.scheduleRebuildLocked()
@@ -573,7 +580,7 @@ private final class CoreAudioTapPipeline: @unchecked Sendable {
         systemDevicesListener = addListener(on: .system, selector: kAudioHardwarePropertyDevices) { [weak self] _, _ in
             guard let self else { return }
             self.onDevicesChanged()
-            guard self.active else { return }
+            guard self.active, !self.waitingForPermission else { return }
             if let preferred = self.preferredOutputUID,
                let preferredID = CoreAudioDeviceDiscovery.deviceID(forUID: preferred),
                preferredID != self.activeOutputDeviceID {
@@ -638,13 +645,17 @@ final class SystemAudioEngine: ObservableObject {
             dspProcessor: dspProcessor,
             spectrumAnalyzer: spectrumAnalyzer,
             onStatusChange: { [weak self] newStatus in
-                Task { @MainActor [weak self] in
-                    self?.status = newStatus
+                DispatchQueue.main.async { [weak self] in
+                    MainActor.assumeIsolated {
+                        self?.status = newStatus
+                    }
                 }
             },
             onDevicesChanged: { [weak self] in
-                Task { @MainActor [weak self] in
-                    self?.refreshOutputDevices()
+                DispatchQueue.main.async { [weak self] in
+                    MainActor.assumeIsolated {
+                        self?.refreshOutputDevices()
+                    }
                 }
             }
         )
