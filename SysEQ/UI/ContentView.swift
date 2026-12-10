@@ -170,7 +170,7 @@ struct ContentView: View {
                 formatter: EQPalette.formatGain,
                 parser: EQPalette.parseDecibelInput
             ) { newPreamp in
-                store.configuration.preampDb = EQCoordinateSpace.roundToTenth(newPreamp)
+                store.setPreampDb(EQCoordinateSpace.roundToTenth(newPreamp))
             }
 
             // Global Bypass Button
@@ -203,7 +203,7 @@ struct ContentView: View {
             }
             .buttonStyle(.plain)
             .fixedSize()
-            .quickTooltip("Toggle Global Bypass (Cmd+B)")
+            .quickTooltip("Toggle Global Bypass")
 
             // Always on Top Pin Button
             Button {
@@ -296,14 +296,12 @@ struct ContentView: View {
                 Button("Cancel") {
                     showingSavePresetSheet = false
                 }
-                .keyboardShortcut(.cancelAction)
 
                 Button("Save") {
                     commitSavePreset()
                 }
                 .buttonStyle(.borderedProminent)
                 .disabled(newPresetName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                .keyboardShortcut(.defaultAction)
             }
         }
         .padding(20)

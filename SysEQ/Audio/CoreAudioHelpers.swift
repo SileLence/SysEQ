@@ -12,6 +12,7 @@ enum CoreAudioError: LocalizedError {
     case osStatus(OSStatus, String)
     case noOutputDevice
     case missingDeviceProperty(String)
+    case unsupportedFormat(String)
 
     var errorDescription: String? {
         switch self {
@@ -21,6 +22,8 @@ enum CoreAudioError: LocalizedError {
             return "No active audio output device found."
         case .missingDeviceProperty(let detail):
             return "Missing CoreAudio property: \(detail)"
+        case .unsupportedFormat(let detail):
+            return "Unsupported audio stream format: \(detail)"
         }
     }
 
@@ -41,7 +44,8 @@ extension AudioObjectID {
     func readProperty<T>(
         selector: AudioObjectPropertySelector,
         scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal,
-        element: AudioObjectPropertyElement = kAudioObjectPropertyElementMain
+        element: AudioObjectPropertyElement = kAudioObjectPropertyElementMain,
+        as type: T.Type
     ) throws -> T {
         var address = AudioObjectPropertyAddress(mSelector: selector, mScope: scope, mElement: element)
         var size = UInt32(MemoryLayout<T>.size)
@@ -128,15 +132,18 @@ extension AudioObjectID {
     }
 
     func readIsAlive() -> Bool {
-        let alive: UInt32 = (try? readProperty(selector: kAudioDevicePropertyDeviceIsAlive)) ?? 1
+        guard let alive = try? readProperty(selector: kAudioDevicePropertyDeviceIsAlive, as: UInt32.self) else {
+            return false
+        }
         return alive != 0
     }
 }
 
 enum CoreAudioDeviceDiscovery {
     static func defaultOutputDeviceID() throws -> AudioObjectID {
-        let deviceID: AudioObjectID = try AudioObjectID.system.readProperty(
-            selector: kAudioHardwarePropertyDefaultOutputDevice
+        let deviceID = try AudioObjectID.system.readProperty(
+            selector: kAudioHardwarePropertyDefaultOutputDevice,
+            as: AudioObjectID.self
         )
         guard deviceID != .unknown else {
             throw CoreAudioError.noOutputDevice
@@ -209,7 +216,7 @@ enum CoreAudioDeviceDiscovery {
                   let name = try? id.readCFStringProperty(selector: kAudioObjectPropertyName) else {
                 return nil
             }
-            let sampleRate: Float64 = (try? id.readProperty(selector: kAudioDevicePropertyNominalSampleRate)) ?? 48_000.0
+            let sampleRate = (try? id.readProperty(selector: kAudioDevicePropertyNominalSampleRate, as: Float64.self)) ?? 48_000.0
             return AudioOutputDeviceInfo(id: id, uid: uid, name: name, sampleRate: sampleRate)
         }
         .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }

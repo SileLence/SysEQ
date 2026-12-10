@@ -4,7 +4,6 @@ import SwiftUI
 struct ScrollWheelEvent: Sendable {
     let deltaY: CGFloat
     let hasPreciseDeltas: Bool
-    let modifierFlags: NSEvent.ModifierFlags
 }
 
 /// Converts both discrete mouse wheel clicks and smooth trackpad gestures into clean integer steps.
@@ -72,8 +71,7 @@ final class ScrollWheelRegistry {
 
             let payload = ScrollWheelEvent(
                 deltaY: deltaY,
-                hasPreciseDeltas: event.hasPreciseScrollingDeltas,
-                modifierFlags: event.modifierFlags
+                hasPreciseDeltas: event.hasPreciseScrollingDeltas
             )
             handler(payload)
             return nil

@@ -90,49 +90,61 @@ private final class AudioRenderContext {
         let availableTapBuffers = min(tapBufferCount, inBuffers.count - tapStartBufferIndex)
         guard availableTapBuffers > 0 else { return noErr }
 
-        let frameCount = computeFrameCount(inBuffers: inBuffers, outBuffers: outBuffers)
+        let frameCount = computeFrameCount(
+            inBuffers: inBuffers,
+            availableTapBuffers: availableTapBuffers,
+            outBuffers: outBuffers
+        )
         guard frameCount > 0 else { return noErr }
 
-        let framesToProcess = min(frameCount, scratchCapacity)
-        extractTapStereoInput(
-            from: inBuffers,
-            startIndex: tapStartBufferIndex,
-            bufferCount: availableTapBuffers,
-            left: scratchLeft,
-            right: scratchRight,
-            frameCount: framesToProcess
-        )
+        var frameOffset = 0
+        while frameOffset < frameCount {
+            let chunk = min(frameCount - frameOffset, scratchCapacity)
+            extractTapStereoInput(
+                from: inBuffers,
+                startIndex: tapStartBufferIndex,
+                bufferCount: availableTapBuffers,
+                frameOffset: frameOffset,
+                left: scratchLeft,
+                right: scratchRight,
+                frameCount: chunk
+            )
 
-        spectrumAnalyzer.pushPreAudio(
-            left: scratchLeft,
-            right: scratchRight,
-            frameCount: UInt32(framesToProcess)
-        )
+            spectrumAnalyzer.pushPreAudio(
+                left: scratchLeft,
+                right: scratchRight,
+                frameCount: UInt32(chunk)
+            )
 
-        processor.processStereo(
-            left: scratchLeft,
-            right: scratchRight,
-            frameCount: UInt32(framesToProcess)
-        )
+            processor.processStereo(
+                left: scratchLeft,
+                right: scratchRight,
+                frameCount: UInt32(chunk)
+            )
 
-        spectrumAnalyzer.pushPostAudio(
-            left: scratchLeft,
-            right: scratchRight,
-            frameCount: UInt32(framesToProcess)
-        )
+            spectrumAnalyzer.pushPostAudio(
+                left: scratchLeft,
+                right: scratchRight,
+                frameCount: UInt32(chunk)
+            )
 
-        writeStereoOutput(
-            left: scratchLeft,
-            right: scratchRight,
-            frameCount: framesToProcess,
-            to: outBuffers
-        )
+            writeStereoOutput(
+                left: scratchLeft,
+                right: scratchRight,
+                frameOffset: frameOffset,
+                frameCount: chunk,
+                to: outBuffers
+            )
+
+            frameOffset += chunk
+        }
 
         return noErr
     }
 
     private func computeFrameCount(
         inBuffers: UnsafeMutableAudioBufferListPointer,
+        availableTapBuffers: Int,
         outBuffers: UnsafeMutableAudioBufferListPointer
     ) -> Int {
         let tapFirst = inBuffers[tapStartBufferIndex]
@@ -141,8 +153,26 @@ private final class AudioRenderContext {
               firstOut.mNumberChannels > 0 else {
             return 0
         }
-        let inFrames = Int(tapFirst.mDataByteSize) / (MemoryLayout<Float>.size * Int(tapFirst.mNumberChannels))
-        let outFrames = Int(firstOut.mDataByteSize) / (MemoryLayout<Float>.size * Int(firstOut.mNumberChannels))
+
+        let floatSize = MemoryLayout<Float>.size
+        var inFrames = Int(tapFirst.mDataByteSize) / (floatSize * Int(tapFirst.mNumberChannels))
+        if tapFirst.mNumberChannels == 1 && availableTapBuffers >= 2 {
+            let tapSecond = inBuffers[tapStartBufferIndex + 1]
+            if tapSecond.mNumberChannels == 1 {
+                let secondInFrames = Int(tapSecond.mDataByteSize) / floatSize
+                inFrames = min(inFrames, secondInFrames)
+            }
+        }
+
+        var outFrames = Int(firstOut.mDataByteSize) / (floatSize * Int(firstOut.mNumberChannels))
+        if firstOut.mNumberChannels == 1 && outBuffers.count >= 2 {
+            let secondOut = outBuffers[1]
+            if secondOut.mNumberChannels == 1 {
+                let secondOutFrames = Int(secondOut.mDataByteSize) / floatSize
+                outFrames = min(outFrames, secondOutFrames)
+            }
+        }
+
         return min(inFrames, outFrames)
     }
 
@@ -150,6 +180,7 @@ private final class AudioRenderContext {
         from inBuffers: UnsafeMutableAudioBufferListPointer,
         startIndex: Int,
         bufferCount: Int,
+        frameOffset: Int,
         left: UnsafeMutablePointer<Float>,
         right: UnsafeMutablePointer<Float>,
         frameCount: Int
@@ -161,46 +192,51 @@ private final class AudioRenderContext {
             return
         }
 
-        if bufferCount == 1 && first.mNumberChannels >= 2 {
+        if first.mNumberChannels >= 2 {
             let channels = Int(first.mNumberChannels)
+            let baseOffset = frameOffset * channels
             for i in 0..<frameCount {
-                let base = i * channels
+                let base = baseOffset + i * channels
                 left[i] = firstData[base]
                 right[i] = firstData[base + 1]
             }
         } else if bufferCount >= 2,
+                  inBuffers[startIndex + 1].mNumberChannels == 1,
                   let rightData = inBuffers[startIndex + 1].mData?.assumingMemoryBound(to: Float.self) {
-            memcpy(left, firstData, frameCount * MemoryLayout<Float>.size)
-            memcpy(right, rightData, frameCount * MemoryLayout<Float>.size)
+            memcpy(left, firstData + frameOffset, frameCount * MemoryLayout<Float>.size)
+            memcpy(right, rightData + frameOffset, frameCount * MemoryLayout<Float>.size)
         } else {
-            memcpy(left, firstData, frameCount * MemoryLayout<Float>.size)
-            memcpy(right, firstData, frameCount * MemoryLayout<Float>.size)
+            memcpy(left, firstData + frameOffset, frameCount * MemoryLayout<Float>.size)
+            memcpy(right, firstData + frameOffset, frameCount * MemoryLayout<Float>.size)
         }
     }
 
     private func writeStereoOutput(
         left: UnsafeMutablePointer<Float>,
         right: UnsafeMutablePointer<Float>,
+        frameOffset: Int,
         frameCount: Int,
         to outBuffers: UnsafeMutableAudioBufferListPointer
     ) {
         let first = outBuffers[0]
         guard let firstData = first.mData?.assumingMemoryBound(to: Float.self) else { return }
 
-        if outBuffers.count == 1 && first.mNumberChannels >= 2 {
+        if first.mNumberChannels >= 2 {
             let channels = Int(first.mNumberChannels)
+            let baseOffset = frameOffset * channels
             for i in 0..<frameCount {
-                let base = i * channels
+                let base = baseOffset + i * channels
                 firstData[base] = left[i]
                 firstData[base + 1] = right[i]
             }
         } else if outBuffers.count >= 2,
+                  outBuffers[1].mNumberChannels == 1,
                   let rightData = outBuffers[1].mData?.assumingMemoryBound(to: Float.self) {
-            memcpy(firstData, left, frameCount * MemoryLayout<Float>.size)
-            memcpy(rightData, right, frameCount * MemoryLayout<Float>.size)
+            memcpy(firstData + frameOffset, left, frameCount * MemoryLayout<Float>.size)
+            memcpy(rightData + frameOffset, right, frameCount * MemoryLayout<Float>.size)
         } else if first.mNumberChannels == 1 {
             for i in 0..<frameCount {
-                firstData[i] = 0.5 * (left[i] + right[i])
+                firstData[frameOffset + i] = 0.5 * (left[i] + right[i])
             }
         }
     }
@@ -245,9 +281,14 @@ private final class CoreAudioTapPipeline: @unchecked Sendable {
         controlQueue.async { [weak self] in
             guard let self else { return }
             self.preferredOutputUID = preferredOutputUID
-            guard !self.active else { return }
+            // If already running normally, avoid tearing down the live pipeline.
+            // If a previous start failed (aggregateDeviceID == .unknown), retry cleanly.
+            if self.active && self.aggregateDeviceID != .unknown {
+                return
+            }
             self.active = true
             self.installSystemListeners()
+            self.teardownPipeline()
             self.startPipeline()
         }
     }
@@ -320,7 +361,15 @@ private final class CoreAudioTapPipeline: @unchecked Sendable {
             self.tapID = createdTapID
 
             let tapUID = try createdTapID.readCFStringProperty(selector: kAudioTapPropertyUID)
-            let tapFormat: AudioStreamBasicDescription = try createdTapID.readProperty(selector: kAudioTapPropertyFormat)
+            let tapFormat = try createdTapID.readProperty(
+                selector: kAudioTapPropertyFormat,
+                as: AudioStreamBasicDescription.self
+            )
+            guard Self.isFloat32LinearPCM(tapFormat) else {
+                throw CoreAudioError.unsupportedFormat(
+                    "Tap format id=\(tapFormat.mFormatID) flags=\(tapFormat.mFormatFlags) bits=\(tapFormat.mBitsPerChannel)"
+                )
+            }
             let tapIsNonInterleaved = (tapFormat.mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0
             let expectedTapBuffers = tapIsNonInterleaved ? max(Int(tapFormat.mChannelsPerFrame), 1) : 1
 
@@ -354,10 +403,20 @@ private final class CoreAudioTapPipeline: @unchecked Sendable {
             self.aggregateDeviceID = createdAggregateID
             self.activeOutputDeviceID = outputID
 
-            let sampleRate: Float64 = (try? createdAggregateID.readProperty(selector: kAudioDevicePropertyNominalSampleRate))
-                ?? (try? outputID.readProperty(selector: kAudioDevicePropertyNominalSampleRate))
+            if let outFormat = try? createdAggregateID.readProperty(
+                selector: kAudioDevicePropertyStreamFormat,
+                scope: kAudioDevicePropertyScopeOutput,
+                as: AudioStreamBasicDescription.self
+            ), !Self.isFloat32LinearPCM(outFormat) {
+                throw CoreAudioError.unsupportedFormat(
+                    "Output format id=\(outFormat.mFormatID) flags=\(outFormat.mFormatFlags) bits=\(outFormat.mBitsPerChannel)"
+                )
+            }
+
+            let sampleRate = (try? createdAggregateID.readProperty(selector: kAudioDevicePropertyNominalSampleRate, as: Float64.self))
+                ?? (try? outputID.readProperty(selector: kAudioDevicePropertyNominalSampleRate, as: Float64.self))
                 ?? 48_000.0
-            let bufferFrameSize: UInt32 = (try? createdAggregateID.readProperty(selector: kAudioDevicePropertyBufferFrameSize)) ?? 512
+            let bufferFrameSize = (try? createdAggregateID.readProperty(selector: kAudioDevicePropertyBufferFrameSize, as: UInt32.self)) ?? 512
 
             dspProcessor.setSampleRate(sampleRate)
             dspProcessor.reset()
@@ -413,10 +472,18 @@ private final class CoreAudioTapPipeline: @unchecked Sendable {
             onDevicesChanged()
             onStatusChange(.running(deviceName: outputName, sampleRate: sampleRate))
         } catch let error as CoreAudioError {
+            teardownPipeline()
             handleStartError(error)
         } catch {
+            teardownPipeline()
             onStatusChange(.error(error.localizedDescription))
         }
+    }
+
+    private static func isFloat32LinearPCM(_ asbd: AudioStreamBasicDescription) -> Bool {
+        asbd.mFormatID == kAudioFormatLinearPCM
+            && (asbd.mFormatFlags & kAudioFormatFlagIsFloat) != 0
+            && asbd.mBitsPerChannel == 32
     }
 
     private func resolveTargetOutputDeviceID() throws -> AudioObjectID {
@@ -496,17 +563,22 @@ private final class CoreAudioTapPipeline: @unchecked Sendable {
         removeSystemListeners()
 
         systemDefaultListener = addListener(on: .system, selector: kAudioHardwarePropertyDefaultOutputDevice) { [weak self] _, _ in
-            guard let self, self.active, self.preferredOutputUID == nil else { return }
-            self.scheduleRebuildLocked()
+            guard let self, self.active else { return }
+            let usingFallbackDefault = self.preferredOutputUID.map { CoreAudioDeviceDiscovery.deviceID(forUID: $0) == nil } ?? true
+            if usingFallbackDefault {
+                self.scheduleRebuildLocked()
+            }
         }
 
         systemDevicesListener = addListener(on: .system, selector: kAudioHardwarePropertyDevices) { [weak self] _, _ in
             guard let self else { return }
             self.onDevicesChanged()
-            if self.active,
-               let preferred = self.preferredOutputUID,
-               CoreAudioDeviceDiscovery.deviceID(forUID: preferred) != nil,
-               self.aggregateDeviceID == .unknown {
+            guard self.active else { return }
+            if let preferred = self.preferredOutputUID,
+               let preferredID = CoreAudioDeviceDiscovery.deviceID(forUID: preferred),
+               preferredID != self.activeOutputDeviceID {
+                self.scheduleRebuildLocked()
+            } else if self.aggregateDeviceID == .unknown {
                 self.scheduleRebuildLocked()
             }
         }

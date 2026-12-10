@@ -48,6 +48,7 @@ final class EQDSPProcessor {
 
     static func magnitudeResponse(
         for configuration: EQConfiguration,
+        channel: EQChannelMode = .stereo,
         sampleRate: Double,
         frequenciesHz: [Double]
     ) -> [Double] {
@@ -59,10 +60,11 @@ final class EQDSPProcessor {
         cBands.withUnsafeBufferPointer { bandPtr in
             frequenciesHz.withUnsafeBufferPointer { freqPtr in
                 magnitudes.withUnsafeMutableBufferPointer { magPtr in
-                    syseq_compute_magnitude_response(
+                    syseq_compute_channel_magnitude_response(
                         bandPtr.baseAddress,
                         UInt32(bandPtr.count),
                         global,
+                        channel.cValue,
                         sampleRate,
                         freqPtr.baseAddress,
                         magPtr.baseAddress,

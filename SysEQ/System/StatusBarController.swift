@@ -80,7 +80,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         let bypassItem = NSMenuItem(
             title: store.isBypassed ? "Enable EQ" : "Bypass EQ",
             action: #selector(toggleBypass),
-            keyEquivalent: "b"
+            keyEquivalent: ""
         )
         bypassItem.target = self
         menu.addItem(bypassItem)
@@ -130,7 +130,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         let openItem = NSMenuItem(
             title: "Open Equalizer…",
             action: #selector(openEqualizer),
-            keyEquivalent: "o"
+            keyEquivalent: ""
         )
         openItem.target = self
         menu.addItem(openItem)
@@ -140,7 +140,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         let quitItem = NSMenuItem(
             title: "Quit SysEQ",
             action: #selector(quitApp),
-            keyEquivalent: "q"
+            keyEquivalent: ""
         )
         quitItem.target = self
         menu.addItem(quitItem)

@@ -32,6 +32,7 @@ final class SysEQAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        store?.persistImmediately()
         store?.audioEngine.stop()
     }
 }

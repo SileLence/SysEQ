@@ -67,13 +67,25 @@ struct EQCoordinateSpace: Sendable {
         }
     }
 
-    /// Generates a log-spaced frequency grid refined around active band centers so narrow high-Q filters (e.g. Notch)
-    /// always render at full depth without jumping between grid samples.
-    func adaptiveCurveFrequencies(baseCount: Int = 600, bands: [EQBand]) -> [Double] {
-        var freqs = logFrequencies(sampleCount: baseCount)
-        let localFactors: [Double] = [0.0, -0.015, 0.015, -0.05, 0.05, -0.14, 0.14, -0.35, 0.35]
+    /// Generates a high-density log-spaced frequency grid refined around all band centers so narrow high-Q
+    /// filters (e.g. Notch) and sharp intersections render smoothly without polygonal kinks.
+    func adaptiveCurveFrequencies(baseCount: Int? = nil, bands: [EQBand]) -> [Double] {
+        let resolvedBaseCount = baseCount ?? max(1400, Int(ceil(size.width * 1.6)))
+        var freqs = logFrequencies(sampleCount: resolvedBaseCount)
+        let localFactors: [Double] = [
+            0.0,
+            -0.006, 0.006,
+            -0.018, 0.018,
+            -0.04, 0.04,
+            -0.08, 0.08,
+            -0.15, 0.15,
+            -0.26, 0.26,
+            -0.45, 0.45,
+            -0.75, 0.75,
+            -1.2, 1.2
+        ]
 
-        for band in bands where band.enabled {
+        for band in bands {
             let safeQ = max(band.q, 0.5)
             for factor in localFactors {
                 let candidate = band.frequencyHz * pow(2.0, factor / safeQ)
@@ -119,7 +131,8 @@ struct EQCoordinateSpace: Sendable {
         (8000, nil),
         (9000, nil),
         (10000, "10k"),
-        (20000, "20k")
+        (20000, "20k"),
+        (30000, "30k")
     ]
 }
 
@@ -144,8 +157,6 @@ enum EQPalette {
             return String(format: "%.1f kHz", hz / 1000.0)
         } else if hz >= 1000 {
             return String(format: "%.2f kHz", hz / 1000.0)
-        } else if hz >= 100 {
-            return String(format: "%.1f Hz", hz)
         } else {
             return String(format: "%.1f Hz", hz)
         }

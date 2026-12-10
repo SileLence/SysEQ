@@ -7,8 +7,8 @@ struct EQGraphView: View {
     @State private var draggingBandID: UUID?
     @State private var dragStartBand: EQBand?
     @State private var hoveredBandID: UUID?
-    @State private var lastEmptyTapTime: Date = .distantPast
-    @State private var lastEmptyTapLocation: CGPoint = .zero
+    @State private var cursorLocation: CGPoint?
+    @State private var marqueeRect: CGRect?
 
     var body: some View {
         GeometryReader { geometry in
@@ -16,8 +16,40 @@ struct EQGraphView: View {
             let sampleRate = currentSampleRate
 
             ZStack(alignment: .topLeading) {
-                // 1. Static Frequency / dB Grid Layer (instant single-click deselect + double-click add)
-                EQGridLayer(scaleRange: store.scaleRange)
+                // 1. Static Frequency / dB Grid Layer + single-click add / drag marquee / right-click deselect
+                EQGridCanvas(scaleRange: store.scaleRange)
+                    .allowsHitTesting(false)
+
+                Color.clear
+                    .contentShape(Rectangle())
+                    .gesture(
+                        DragGesture(minimumDistance: 0, coordinateSpace: .named("eqGraph"))
+                            .onChanged { value in
+                                let distance = hypot(value.translation.width, value.translation.height)
+                                if distance >= 4 || marqueeRect != nil {
+                                    let rect = CGRect(
+                                        x: min(value.startLocation.x, value.location.x),
+                                        y: min(value.startLocation.y, value.location.y),
+                                        width: abs(value.location.x - value.startLocation.x),
+                                        height: abs(value.location.y - value.startLocation.y)
+                                    )
+                                    marqueeRect = rect
+                                    updateMarqueeSelection(in: rect, space: space)
+                                }
+                            }
+                            .onEnded { value in
+                                if marqueeRect != nil {
+                                    marqueeRect = nil
+                                } else {
+                                    handleEmptyGraphClick(at: value.startLocation, space: space)
+                                }
+                            }
+                    )
+                    .overlay(
+                        RightClickReceiver {
+                            store.clearSelection()
+                        }
+                    )
 
                 // 2. Isolated Real-Time Spectrum Layer (45 FPS updates stay local to this subview)
                 SpectrumAnalyzerLayer(
@@ -32,22 +64,28 @@ struct EQGraphView: View {
                 // 3. EQ Band & Combined Response Curves Layer
                 EQCurvesLayer(
                     configuration: store.configuration,
-                    selectedBandID: store.selectedBandID,
+                    selectedBandIDs: store.selectedBandIDs,
                     scaleRange: store.scaleRange,
                     sampleRate: sampleRate
                 )
                 .allowsHitTesting(false)
 
-                // 4. Interactive Band Nodes Overlay
+                // 4. Cursor Axis Readout (frequency at bottom axis, gain at left axis)
+                if let cursorLocation, draggingBandID == nil, hoveredBandID == nil, marqueeRect == nil {
+                    GraphCursorOverlay(location: cursorLocation, space: space)
+                        .allowsHitTesting(false)
+                }
+
+                // 5. Interactive Band Nodes Overlay
                 ForEach(Array(store.configuration.bands.enumerated()), id: \.element.id) { index, band in
                     EQBandNodeView(
                         band: band,
                         index: index,
-                        isSelected: band.id == store.selectedBandID,
+                        isSelected: store.selectedBandIDs.contains(band.id),
                         isGlobalBypassed: store.isBypassed,
                         space: space,
                         onSelect: {
-                            store.selectedBandID = band.id
+                            store.selectBand(band.id)
                         },
                         onDragChanged: { translation in
                             handleNodeDrag(band: band, translation: translation, space: space)
@@ -81,13 +119,35 @@ struct EQGraphView: View {
                     )
                 }
 
-                // 5. Instant Live Readout Badge while hovering or dragging a node
-                if let activeReadoutID = draggingBandID ?? hoveredBandID,
+                // 6. Marquee Selection Box
+                if let marqueeRect {
+                    RoundedRectangle(cornerRadius: 4, style: .continuous)
+                        .fill(Color(red: 1.0, green: 0.80, blue: 0.34).opacity(0.10))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                .strokeBorder(Color(red: 1.0, green: 0.80, blue: 0.34).opacity(0.55), lineWidth: 1)
+                        )
+                        .frame(width: marqueeRect.width, height: marqueeRect.height)
+                        .position(x: marqueeRect.midX, y: marqueeRect.midY)
+                        .allowsHitTesting(false)
+                }
+
+                // 7. Instant Live Readout Badge while hovering or dragging a node
+                if marqueeRect == nil,
+                   let activeReadoutID = draggingBandID ?? hoveredBandID,
                    let band = store.configuration.bands.first(where: { $0.id == activeReadoutID }) {
                     nodeTooltip(for: band, space: space)
                 }
             }
             .coordinateSpace(name: "eqGraph")
+            .onContinuousHover(coordinateSpace: .named("eqGraph")) { phase in
+                switch phase {
+                case .active(let location):
+                    cursorLocation = location
+                case .ended:
+                    cursorLocation = nil
+                }
+            }
             .background(
                 LinearGradient(
                     colors: [
@@ -113,86 +173,33 @@ struct EQGraphView: View {
         return 48_000.0
     }
 
-    // MARK: - Grid Layer (Instant Single-Click Deselect + Double-Click Add)
-
-    private func EQGridLayer(scaleRange: EQScaleRange) -> some View {
-        GeometryReader { geo in
-            let space = EQCoordinateSpace(size: geo.size, scaleRange: scaleRange)
-            Canvas { context, size in
-                let canvasSpace = EQCoordinateSpace(size: size, scaleRange: scaleRange)
-                drawGrid(in: &context, space: canvasSpace)
-            }
-            .contentShape(Rectangle())
-            .onTapGesture(count: 1) { location in
-                handleEmptyGraphClick(at: location, space: space)
-            }
-        }
-    }
+    // MARK: - Single-Click Add Band
 
     private func handleEmptyGraphClick(at location: CGPoint, space: EQCoordinateSpace) {
-        let now = Date()
-        let elapsed = now.timeIntervalSince(lastEmptyTapTime)
-        let distance = hypot(location.x - lastEmptyTapLocation.x, location.y - lastEmptyTapLocation.y)
-
-        if elapsed <= NSEvent.doubleClickInterval && distance < 14.0 {
-            lastEmptyTapTime = .distantPast
-            let freq = space.frequency(forX: location.x)
-            let gain = space.gainDb(forY: location.y)
-            let defaultType: EQFilterType = freq < 35 ? .lowCut : .bell
-            store.addBand(
-                frequencyHz: freq,
-                gainDb: defaultType.supportsGain ? gain : 0.0,
-                type: defaultType,
-                q: defaultType.isPassFilter ? EQConstraints.defaultQ : 1.0
-            )
-        } else {
-            lastEmptyTapTime = now
-            lastEmptyTapLocation = location
-            store.selectedBandID = nil
-        }
+        let freq = space.frequency(forX: location.x)
+        let gain = space.gainDb(forY: location.y)
+        let defaultType = EQFilterType.defaultType(forFrequencyHz: freq)
+        let usesButterworthQ = defaultType.isPassFilter || defaultType == .lowShelf || defaultType == .highShelf
+        store.addBand(
+            frequencyHz: freq,
+            gainDb: defaultType.supportsGain ? gain : 0.0,
+            type: defaultType,
+            q: usesButterworthQ ? EQConstraints.defaultQ : 1.0
+        )
     }
 
-    private func drawGrid(in context: inout GraphicsContext, space: EQCoordinateSpace) {
-        let size = space.size
-
-        for item in EQCoordinateSpace.gridFrequenciesHz {
-            let x = space.x(for: item.hz)
-            let isMajor = (item.label != nil)
-            var path = Path()
-            path.move(to: CGPoint(x: x, y: 0))
-            path.addLine(to: CGPoint(x: x, y: size.height))
-            context.stroke(
-                path,
-                with: .color(Color.white.opacity(isMajor ? 0.09 : 0.035)),
-                lineWidth: isMajor ? 1.0 : 0.5
+    private func updateMarqueeSelection(in rect: CGRect, space: EQCoordinateSpace) {
+        var selected = Set<UUID>()
+        for band in store.configuration.bands {
+            let point = CGPoint(
+                x: space.x(for: band.frequencyHz),
+                y: Self.nodeY(for: band, space: space)
             )
-
-            if let label = item.label, x > 14, x < size.width - 18 {
-                let text = Text(label)
-                    .font(.system(size: 10, weight: .medium, design: .rounded))
-                    .foregroundColor(.white.opacity(0.38))
-                context.draw(text, at: CGPoint(x: x, y: size.height - 10), anchor: .center)
+            if rect.contains(point) {
+                selected.insert(band.id)
             }
         }
-
-        for db in space.scaleRange.gridStepsDb {
-            let y = space.y(forGainDb: db)
-            let isZero = (db == 0)
-            var path = Path()
-            path.move(to: CGPoint(x: 0, y: y))
-            path.addLine(to: CGPoint(x: size.width, y: y))
-            context.stroke(
-                path,
-                with: .color(Color.white.opacity(isZero ? 0.22 : 0.06)),
-                lineWidth: isZero ? 1.2 : 0.75
-            )
-
-            let labelStr = db == 0 ? "0 dB" : String(format: "%+.0f", db)
-            let text = Text(labelStr)
-                .font(.system(size: 10, weight: .medium, design: .monospaced))
-                .foregroundColor(.white.opacity(isZero ? 0.50 : 0.35))
-            context.draw(text, at: CGPoint(x: 8, y: y - 7), anchor: .leading)
-        }
+        store.setSelectedBands(selected)
     }
 
     // MARK: - Node Drag & Tooltip Helpers
@@ -205,29 +212,34 @@ struct EQGraphView: View {
         }
         guard let originBand = dragStartBand else { return }
 
-        let isFine = NSEvent.modifierFlags.contains(.shift)
-        let scale = isFine ? 0.2 : 1.0
-
         let originX = space.x(for: originBand.frequencyHz)
-        let newFreq = space.frequency(forX: originX + translation.width * scale)
+        let newFreq = space.frequency(forX: originX + translation.width)
 
         var updated = band
         updated.frequencyHz = newFreq
 
-        if updated.type.supportsGain {
+        if updated.type == .tiltShelf {
+            // Tilt Shelf curve spans ±gainDb/2; anchor node vertically on the high-side asymptote (+gainDb/2).
+            let originY = space.y(forGainDb: originBand.gainDb * 0.5)
+            let newHalfGain = space.gainDb(forY: originY + translation.height)
+            updated.gainDb = (newHalfGain * 2.0).clamped(to: EQConstraints.minGainDb...EQConstraints.maxGainDb)
+        } else if updated.type.supportsGain {
             let originY = space.y(forGainDb: originBand.gainDb)
-            updated.gainDb = space.gainDb(forY: originY + translation.height * scale)
+            updated.gainDb = space.gainDb(forY: originY + translation.height)
         } else if updated.type.isPassFilter && updated.supportsQ {
             // Vertical drag on High Pass / Low Pass adjusts cutoff resonance Q (0 dB = flat Butterworth).
             let originResonanceDb = originBand.passResonanceDb
             let originY = space.y(forGainDb: originResonanceDb)
-            let newResonanceDb = space.gainDb(forY: originY + translation.height * scale)
-            updated.q = EQBand.passQ(forResonanceDb: newResonanceDb, range: 0.1...18.0)
+            let newResonanceDb = space.gainDb(forY: originY + translation.height)
+            updated.q = EQBand.passQ(forResonanceDb: newResonanceDb, range: EQConstraints.minQ...EQConstraints.maxQ)
         }
         store.updateBand(updated)
     }
 
     static func nodeY(for band: EQBand, space: EQCoordinateSpace) -> CGFloat {
+        if band.type == .tiltShelf {
+            return space.y(forGainDb: band.gainDb * 0.5)
+        }
         if band.type.supportsGain {
             return space.y(forGainDb: band.gainDb)
         }
@@ -275,6 +287,159 @@ struct EQGraphView: View {
             y: (nodeY + yOffset).clamped(to: 20...max(20, space.size.height - 20))
         )
         .allowsHitTesting(false)
+    }
+}
+
+// MARK: - Isolated Static Grid Canvas
+
+private struct EQGridCanvas: View, Equatable {
+    let scaleRange: EQScaleRange
+
+    var body: some View {
+        Canvas { context, size in
+            let space = EQCoordinateSpace(size: size, scaleRange: scaleRange)
+            drawGrid(in: &context, space: space)
+        }
+    }
+
+    private func drawGrid(in context: inout GraphicsContext, space: EQCoordinateSpace) {
+        let size = space.size
+
+        for item in EQCoordinateSpace.gridFrequenciesHz {
+            let x = space.x(for: item.hz)
+            let isMajor = (item.label != nil)
+            var path = Path()
+            path.move(to: CGPoint(x: x, y: 0))
+            path.addLine(to: CGPoint(x: x, y: size.height))
+            context.stroke(
+                path,
+                with: .color(Color.white.opacity(isMajor ? 0.09 : 0.035)),
+                lineWidth: isMajor ? 1.0 : 0.5
+            )
+
+            if let label = item.label, x > 14, x < size.width - 18 {
+                let text = Text(label)
+                    .font(.system(size: 10, weight: .medium, design: .rounded))
+                    .foregroundColor(.white.opacity(0.38))
+                context.draw(text, at: CGPoint(x: x, y: size.height - 10), anchor: .center)
+            }
+        }
+
+        for db in space.scaleRange.gridStepsDb {
+            let y = space.y(forGainDb: db)
+            let isZero = (db == 0)
+            var path = Path()
+            path.move(to: CGPoint(x: 0, y: y))
+            path.addLine(to: CGPoint(x: size.width, y: y))
+            context.stroke(
+                path,
+                with: .color(Color.white.opacity(isZero ? 0.22 : 0.06)),
+                lineWidth: isZero ? 1.2 : 0.75
+            )
+
+            let labelStr = db == 0 ? "0 dB" : String(format: "%+.0f", db)
+            let text = Text(labelStr)
+                .font(.system(size: 10, weight: .medium, design: .monospaced))
+                .foregroundColor(.white.opacity(isZero ? 0.50 : 0.35))
+            context.draw(text, at: CGPoint(x: 8, y: y - 7), anchor: .leading)
+        }
+    }
+}
+
+// MARK: - Live Cursor Axis Readout Overlay
+
+private struct GraphCursorOverlay: View {
+    let location: CGPoint
+    let space: EQCoordinateSpace
+
+    var body: some View {
+        let clampedX = location.x.clamped(to: 0...max(0, space.size.width))
+        let clampedY = location.y.clamped(to: 0...max(0, space.size.height))
+        let freq = space.frequency(forX: clampedX)
+        let gain = space.gainDb(forY: clampedY)
+
+        ZStack(alignment: .topLeading) {
+            Canvas { context, size in
+                var vPath = Path()
+                vPath.move(to: CGPoint(x: clampedX, y: 0))
+                vPath.addLine(to: CGPoint(x: clampedX, y: size.height))
+                context.stroke(
+                    vPath,
+                    with: .color(Color.white.opacity(0.08)),
+                    lineWidth: 0.75
+                )
+
+                var hPath = Path()
+                hPath.move(to: CGPoint(x: 0, y: clampedY))
+                hPath.addLine(to: CGPoint(x: size.width, y: clampedY))
+                context.stroke(
+                    hPath,
+                    with: .color(Color.white.opacity(0.08)),
+                    lineWidth: 0.75
+                )
+            }
+
+            // Frequency readout along bottom axis
+            axisBadge(EQPalette.formatFrequency(freq))
+                .position(
+                    x: clampedX.clamped(to: 42...max(42, space.size.width - 42)),
+                    y: max(14, space.size.height - 13)
+                )
+
+            // Gain readout along left axis
+            axisBadge(EQPalette.formatGain(gain))
+                .position(
+                    x: 36,
+                    y: clampedY.clamped(to: 14...max(14, space.size.height - 30))
+                )
+        }
+    }
+
+    private func axisBadge(_ text: String) -> some View {
+        Text(text)
+            .font(.system(size: 10, weight: .semibold, design: .monospaced))
+            .foregroundStyle(Color.white.opacity(0.92))
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2.5)
+            .background(
+                Capsule()
+                    .fill(Color(red: 0.11, green: 0.13, blue: 0.17).opacity(0.92))
+            )
+            .overlay(
+                Capsule()
+                    .strokeBorder(Color.white.opacity(0.16), lineWidth: 0.75)
+            )
+    }
+}
+
+// MARK: - Passive Right-Click Receiver (Deselect on Empty Graph)
+
+private final class RightClickNSView: NSView {
+    var onRightClick: (() -> Void)?
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard NSApp.currentEvent?.type == .rightMouseDown else {
+            return nil
+        }
+        return super.hitTest(point)
+    }
+
+    override func rightMouseDown(with event: NSEvent) {
+        onRightClick?()
+    }
+}
+
+private struct RightClickReceiver: NSViewRepresentable {
+    let onRightClick: () -> Void
+
+    func makeNSView(context: Context) -> RightClickNSView {
+        let view = RightClickNSView()
+        view.onRightClick = onRightClick
+        return view
+    }
+
+    func updateNSView(_ nsView: RightClickNSView, context: Context) {
+        nsView.onRightClick = onRightClick
     }
 }
 
@@ -376,8 +541,7 @@ private struct EQBandNodeView: View {
             updated.slope = nextSlope
             onHoverScrollAdjusted(updated)
         } else {
-            let sensitivity = event.modifierFlags.contains(.shift) ? 0.01 : 0.035
-            let factor = exp(Double(event.deltaY) * sensitivity)
+            let factor = exp(Double(event.deltaY) * 0.035)
             var updated = band
             updated.q = (band.q * factor).clamped(to: EQConstraints.minQ...EQConstraints.maxQ)
             onHoverScrollAdjusted(updated)
@@ -466,7 +630,11 @@ private struct SpectrumAnalyzerLayer: View {
     let scaleRange: EQScaleRange
 
     @State private var spectrumFrame: SpectrumFrame = .empty
-    private let spectrumSampleCount = 360
+    private static let spectrumSampleCount = 360
+    private static let spectrumFrequencies: [Double] = EQCoordinateSpace(
+        size: CGSize(width: 1000, height: 500),
+        scaleRange: .db12
+    ).logFrequencies(sampleCount: spectrumSampleCount)
 
     private var shouldRun: Bool {
         isEnabled && isEngineRunning
@@ -491,8 +659,7 @@ private struct SpectrumAnalyzerLayer: View {
                 spectrumFrame = .empty
                 return
             }
-            let referenceSpace = EQCoordinateSpace(size: CGSize(width: 1000, height: 500), scaleRange: scaleRange)
-            let freqs = referenceSpace.logFrequencies(sampleCount: spectrumSampleCount)
+            let freqs = Self.spectrumFrequencies
             while !Task.isCancelled {
                 spectrumFrame = analyzer.sampleAndCompute(
                     sampleRate: sampleRate,
@@ -504,7 +671,7 @@ private struct SpectrumAnalyzerLayer: View {
     }
 
     private func drawSpectra(in context: inout GraphicsContext, space: EQCoordinateSpace) {
-        let freqs = space.logFrequencies(sampleCount: spectrumSampleCount)
+        let freqs = Self.spectrumFrequencies
 
         if spectrumFrame.preDb.count == freqs.count {
             drawSingleSpectrum(
@@ -602,7 +769,7 @@ private struct SpectrumAnalyzerLayer: View {
 
 private struct EQCurvesLayer: View, Equatable {
     let configuration: EQConfiguration
-    let selectedBandID: UUID?
+    let selectedBandIDs: Set<UUID>
     let scaleRange: EQScaleRange
     let sampleRate: Double
 
@@ -621,27 +788,44 @@ private struct EQCurvesLayer: View, Equatable {
         freqs: [Double]
     ) {
         let zeroY = space.y(forGainDb: 0.0)
+        let endX = freqs.last.map { space.x(for: $0) } ?? space.size.width
 
-        for (index, band) in configuration.bands.enumerated() where band.enabled {
-            let isSelected = (band.id == selectedBandID)
+        for (index, band) in configuration.bands.enumerated() {
+            let isSelected = selectedBandIDs.contains(band.id)
             let color = EQPalette.color(forBandIndex: index)
+            var previewBand = band
+            previewBand.enabled = true
+
             let mags = EQDSPProcessor.bandMagnitudeResponse(
-                for: band,
+                for: previewBand,
                 sampleRate: sampleRate,
                 frequenciesHz: freqs
             )
 
             let strokePath = Self.buildCurvePath(freqs: freqs, magnitudesDb: mags, space: space)
 
-            if isSelected {
+            if !band.enabled {
+                if isSelected {
+                    var fillPath = strokePath
+                    fillPath.addLine(to: CGPoint(x: endX, y: zeroY))
+                    fillPath.addLine(to: CGPoint(x: 0, y: zeroY))
+                    fillPath.closeSubpath()
+                    context.fill(fillPath, with: .color(Color.white.opacity(0.05)))
+                }
+                context.stroke(
+                    strokePath,
+                    with: .color(Color.white.opacity(isSelected ? 0.38 : 0.20)),
+                    style: StrokeStyle(lineWidth: isSelected ? 1.15 : 0.85, dash: [4, 3])
+                )
+            } else if isSelected {
                 var fillPath = strokePath
-                fillPath.addLine(to: CGPoint(x: space.size.width, y: zeroY))
+                fillPath.addLine(to: CGPoint(x: endX, y: zeroY))
                 fillPath.addLine(to: CGPoint(x: 0, y: zeroY))
                 fillPath.closeSubpath()
-                context.fill(fillPath, with: .color(color.opacity(configuration.isBypassed ? 0.06 : 0.18)))
-                context.stroke(strokePath, with: .color(color.opacity(configuration.isBypassed ? 0.35 : 0.85)), lineWidth: 1.5)
+                context.fill(fillPath, with: .color(color.opacity(configuration.isBypassed ? 0.06 : 0.16)))
+                context.stroke(strokePath, with: .color(color.opacity(configuration.isBypassed ? 0.35 : 0.85)), lineWidth: 1.25)
             } else {
-                context.stroke(strokePath, with: .color(color.opacity(0.25)), lineWidth: 1.0)
+                context.stroke(strokePath, with: .color(color.opacity(0.28)), lineWidth: 0.9)
             }
         }
     }
@@ -653,9 +837,46 @@ private struct EQCurvesLayer: View, Equatable {
     ) {
         var unbypassedConfig = configuration
         unbypassedConfig.isBypassed = false
+        let endX = freqs.last.map { space.x(for: $0) } ?? space.size.width
+        let hasSplitChannels = unbypassedConfig.bands.contains { $0.enabled && $0.channelMode != .stereo }
+
+        if hasSplitChannels {
+            let leftMags = EQDSPProcessor.magnitudeResponse(
+                for: unbypassedConfig,
+                channel: .left,
+                sampleRate: sampleRate,
+                frequenciesHz: freqs
+            )
+            let rightMags = EQDSPProcessor.magnitudeResponse(
+                for: unbypassedConfig,
+                channel: .right,
+                sampleRate: sampleRate,
+                frequenciesHz: freqs
+            )
+            let leftPath = Self.buildCurvePath(freqs: freqs, magnitudesDb: leftMags, space: space)
+            let rightPath = Self.buildCurvePath(freqs: freqs, magnitudesDb: rightMags, space: space)
+
+            if configuration.isBypassed {
+                context.stroke(leftPath, with: .color(Color.white.opacity(0.28)), style: StrokeStyle(lineWidth: 1.35, dash: [5, 4]))
+                context.stroke(rightPath, with: .color(Color.white.opacity(0.22)), style: StrokeStyle(lineWidth: 1.35, dash: [3, 4]))
+            } else {
+                context.stroke(
+                    leftPath,
+                    with: .color(Color(red: 0.35, green: 0.85, blue: 1.0)),
+                    style: StrokeStyle(lineWidth: 1.6, lineCap: .round, lineJoin: .round)
+                )
+                context.stroke(
+                    rightPath,
+                    with: .color(Color(red: 1.0, green: 0.56, blue: 0.42)),
+                    style: StrokeStyle(lineWidth: 1.6, lineCap: .round, lineJoin: .round)
+                )
+            }
+            return
+        }
 
         let mags = EQDSPProcessor.magnitudeResponse(
             for: unbypassedConfig,
+            channel: .stereo,
             sampleRate: sampleRate,
             frequenciesHz: freqs
         )
@@ -665,18 +886,28 @@ private struct EQCurvesLayer: View, Equatable {
             context.stroke(
                 curvePath,
                 with: .color(Color.white.opacity(0.32)),
-                style: StrokeStyle(lineWidth: 1.8, dash: [5, 4])
+                style: StrokeStyle(lineWidth: 1.5, dash: [5, 4])
             )
         } else {
+            let zeroY = space.y(forGainDb: 0.0)
+            var fillPath = curvePath
+            fillPath.addLine(to: CGPoint(x: endX, y: zeroY))
+            fillPath.addLine(to: CGPoint(x: 0, y: zeroY))
+            fillPath.closeSubpath()
+            context.fill(
+                fillPath,
+                with: .color(Color(red: 1.0, green: 0.72, blue: 0.22).opacity(0.07))
+            )
+
             context.stroke(
                 curvePath,
-                with: .color(Color(red: 1.0, green: 0.80, blue: 0.30).opacity(0.25)),
-                style: StrokeStyle(lineWidth: 5.5, lineCap: .round, lineJoin: .round)
+                with: .color(Color(red: 1.0, green: 0.78, blue: 0.26).opacity(0.14)),
+                style: StrokeStyle(lineWidth: 3.0, lineCap: .round, lineJoin: .round)
             )
             context.stroke(
                 curvePath,
-                with: .color(Color(red: 1.0, green: 0.85, blue: 0.42)),
-                style: StrokeStyle(lineWidth: 2.2, lineCap: .round, lineJoin: .round)
+                with: .color(Color(red: 1.0, green: 0.82, blue: 0.34)),
+                style: StrokeStyle(lineWidth: 1.65, lineCap: .round, lineJoin: .round)
             )
         }
     }

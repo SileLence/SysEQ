@@ -10,7 +10,7 @@ final class EQStore: ObservableObject {
         }
     }
 
-    @Published var selectedBandID: UUID?
+    @Published var selectedBandIDs: Set<UUID> = []
     @Published var scaleRange: EQScaleRange {
         didSet { schedulePersist() }
     }
@@ -66,7 +66,7 @@ final class EQStore: ObservableObject {
         self.autoStartEngine = savedState?.autoStartEngine ?? true
         self.analyzerEnabled = savedState?.analyzerEnabled ?? true
         self.isAlwaysOnTop = savedState?.isAlwaysOnTop ?? false
-        self.selectedBandID = initialConfig.bands.first?.id
+        self.selectedBandIDs = initialConfig.bands.first.map { [$0.id] } ?? []
         self.activePresetName = loadedPresets.first(where: { $0.configuration == initialConfig })?.name
 
         engine.spectrumAnalyzer.setEnabled(self.analyzerEnabled)
@@ -111,6 +111,15 @@ final class EQStore: ObservableObject {
         set { configuration.isBypassed = newValue }
     }
 
+    var selectedBandID: UUID? {
+        get {
+            selectedBandIDs.count == 1 ? selectedBandIDs.first : nil
+        }
+        set {
+            selectedBandIDs = newValue.map { [$0] } ?? []
+        }
+    }
+
     var selectedBand: EQBand? {
         guard let selectedBandID else { return nil }
         return configuration.bands.first { $0.id == selectedBandID }
@@ -119,6 +128,30 @@ final class EQStore: ObservableObject {
     var selectedBandIndex: Int? {
         guard let selectedBandID else { return nil }
         return configuration.bands.firstIndex { $0.id == selectedBandID }
+    }
+
+    var selectedBands: [EQBand] {
+        configuration.bands.filter { selectedBandIDs.contains($0.id) }
+    }
+
+    func selectBand(_ id: UUID) {
+        selectedBandIDs = [id]
+    }
+
+    func toggleBandSelection(_ id: UUID) {
+        if selectedBandIDs.contains(id) {
+            selectedBandIDs.remove(id)
+        } else {
+            selectedBandIDs.insert(id)
+        }
+    }
+
+    func setSelectedBands(_ ids: Set<UUID>) {
+        selectedBandIDs = ids
+    }
+
+    func clearSelection() {
+        selectedBandIDs.removeAll()
     }
 
     func toggleAudioEngine() {
@@ -155,8 +188,19 @@ final class EQStore: ObservableObject {
     func updateBand(_ band: EQBand) {
         guard let index = configuration.bands.firstIndex(where: { $0.id == band.id }) else { return }
         var normalized = band
+        normalized.frequencyHz = normalized.frequencyHz.clamped(to: EQConstraints.minFrequencyHz...EQConstraints.maxFrequencyHz)
         normalized.gainDb = EQCoordinateSpace.roundToTenth(normalized.gainDb)
+            .clamped(to: EQConstraints.minGainDb...EQConstraints.maxGainDb)
+        normalized.q = normalized.q.clamped(to: EQConstraints.minQ...EQConstraints.maxQ)
         configuration.bands[index] = normalized
+        activePresetName = nil
+    }
+
+    func setPreampDb(_ db: Double) {
+        let clamped = EQCoordinateSpace.roundToTenth(db)
+            .clamped(to: EQConstraints.minPreampDb...EQConstraints.maxPreampDb)
+        guard configuration.preampDb != clamped else { return }
+        configuration.preampDb = clamped
         activePresetName = nil
     }
 
@@ -169,12 +213,46 @@ final class EQStore: ObservableObject {
     func removeBand(id: UUID) {
         guard let index = configuration.bands.firstIndex(where: { $0.id == id }) else { return }
         configuration.bands.remove(at: index)
-        if selectedBandID == id {
-            selectedBandID = configuration.bands.indices.contains(index)
+        selectedBandIDs.remove(id)
+        if selectedBandIDs.isEmpty {
+            if let fallback = configuration.bands.indices.contains(index)
                 ? configuration.bands[index].id
-                : configuration.bands.last?.id
+                : configuration.bands.last?.id {
+                selectedBandIDs = [fallback]
+            }
         }
         activePresetName = nil
+    }
+
+    func removeBands(ids: Set<UUID>) {
+        guard !ids.isEmpty else { return }
+        configuration.bands.removeAll { ids.contains($0.id) }
+        selectedBandIDs.subtract(ids)
+        activePresetName = nil
+    }
+
+    func removeSelectedBands() {
+        if selectedBandIDs.count == 1, let singleID = selectedBandIDs.first {
+            removeBand(id: singleID)
+        } else {
+            removeBands(ids: selectedBandIDs)
+        }
+    }
+
+    func setBandsEnabled(_ enabled: Bool, ids: Set<UUID>) {
+        guard !ids.isEmpty else { return }
+        var updated = configuration.bands
+        var changed = false
+        for i in updated.indices where ids.contains(updated[i].id) {
+            if updated[i].enabled != enabled {
+                updated[i].enabled = enabled
+                changed = true
+            }
+        }
+        if changed {
+            configuration.bands = updated
+            activePresetName = nil
+        }
     }
 
     func resetToFlat() {
@@ -206,15 +284,24 @@ final class EQStore: ObservableObject {
     }
 
     func deletePreset(id: UUID) {
+        if let deleted = presets.first(where: { $0.id == id }),
+           activePresetName == deleted.name {
+            activePresetName = nil
+        }
         presets.removeAll { $0.id == id }
         persistence.savePresets(presets)
     }
 
     // MARK: - Persistence
 
-    private func schedulePersist() {
+    func persistImmediately() {
         saveWorkItem?.cancel()
-        let snapshot = PersistedAppState(
+        saveWorkItem = nil
+        persistence.saveState(currentPersistedState())
+    }
+
+    private func currentPersistedState() -> PersistedAppState {
+        PersistedAppState(
             configuration: configuration,
             scaleRange: scaleRange,
             selectedOutputDeviceUID: audioEngine.selectedOutputDeviceUID,
@@ -222,6 +309,11 @@ final class EQStore: ObservableObject {
             analyzerEnabled: analyzerEnabled,
             isAlwaysOnTop: isAlwaysOnTop
         )
+    }
+
+    private func schedulePersist() {
+        saveWorkItem?.cancel()
+        let snapshot = currentPersistedState()
         let persistenceRef = persistence
         let work = DispatchWorkItem {
             persistenceRef.saveState(snapshot)

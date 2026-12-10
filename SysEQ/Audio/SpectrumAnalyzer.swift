@@ -9,7 +9,8 @@ struct SpectrumFrame: Equatable, Sendable {
     static let empty = SpectrumFrame(preDb: [], postDb: [], hasSignal: false)
 }
 
-/// Reusable single-channel vDSP real-time FFT analyzer backed by a lock-free C ring buffer.
+/// Reusable stereo vDSP real-time FFT analyzer backed by a lock-free C stereo ring buffer.
+/// Evaluates stereo average power spectrum 0.5 * (|FFT(L)|^2 + |FFT(R)|^2) to avoid mono phase cancellation.
 private final class ChannelSpectrumFFT {
     let fftSize: Int
     let halfSize: Int
@@ -17,19 +18,29 @@ private final class ChannelSpectrumFFT {
 
     private let ringBuffer: OpaquePointer
     private let fftSetup: FFTSetup
-    private var slidingWindow: [Float]
-    private var incomingScratch: [Float]
+    private var slidingWindowL: [Float]
+    private var slidingWindowR: [Float]
+    private var incomingScratchL: [Float]
+    private var incomingScratchR: [Float]
     private var windowedInput: [Float]
     private var hannWindow: [Float]
+    private var magnitudesSqL: [Float]
+    private var magnitudesSqR: [Float]
     private var magnitudesSq: [Float]
     private var smoothedDb: [Double] = []
 
     private let realPart: UnsafeMutablePointer<Float>
     private let imagPart: UnsafeMutablePointer<Float>
 
+    private var lastAudioTimestamp: Double = 0
+    private var lastEvalTimestamp: Double = 0
+    private var hasReceivedAudio: Bool = false
+
     static let floorDb: Double = -96.0
     private let attackCoeff: Double = 0.55
     private let releaseCoeff: Double = 0.16
+    private let nominalDt: Double = 0.022
+    private let staleAudioTimeoutSec: Double = 0.25
 
     init(fftSize: Int = 8192) {
         self.fftSize = fftSize
@@ -46,10 +57,14 @@ private final class ChannelSpectrumFFT {
         }
         self.fftSetup = setup
 
-        self.slidingWindow = [Float](repeating: 0, count: fftSize)
-        self.incomingScratch = [Float](repeating: 0, count: fftSize * 2)
+        self.slidingWindowL = [Float](repeating: 0, count: fftSize)
+        self.slidingWindowR = [Float](repeating: 0, count: fftSize)
+        self.incomingScratchL = [Float](repeating: 0, count: fftSize * 2)
+        self.incomingScratchR = [Float](repeating: 0, count: fftSize * 2)
         self.windowedInput = [Float](repeating: 0, count: fftSize)
         self.hannWindow = [Float](repeating: 0, count: fftSize)
+        self.magnitudesSqL = [Float](repeating: 0, count: halfSize)
+        self.magnitudesSqR = [Float](repeating: 0, count: halfSize)
         self.magnitudesSq = [Float](repeating: 0, count: halfSize)
 
         self.realPart = UnsafeMutablePointer<Float>.allocate(capacity: halfSize)
@@ -57,7 +72,9 @@ private final class ChannelSpectrumFFT {
         self.realPart.initialize(repeating: 0, count: halfSize)
         self.imagPart.initialize(repeating: 0, count: halfSize)
 
-        vDSP_hann_window(&hannWindow, vDSP_Length(fftSize), Int32(vDSP_HANN_NORM))
+        // Use vDSP_HANN_DENORM (peak 1.0, coherent gain 0.5) so a 0 dBFS sine produces
+        // magSq == (fftSize / 2)^2 after vDSP_fft_zrip (which includes a 2x scale factor).
+        vDSP_hann_window(&hannWindow, vDSP_Length(fftSize), Int32(vDSP_HANN_DENORM))
     }
 
     deinit {
@@ -78,7 +95,11 @@ private final class ChannelSpectrumFFT {
 
     func reset() {
         syseq_ringbuffer_reset(ringBuffer)
-        vDSP_vclr(&slidingWindow, 1, vDSP_Length(fftSize))
+        vDSP_vclr(&slidingWindowL, 1, vDSP_Length(fftSize))
+        vDSP_vclr(&slidingWindowR, 1, vDSP_Length(fftSize))
+        lastAudioTimestamp = 0
+        lastEvalTimestamp = 0
+        hasReceivedAudio = false
         if !smoothedDb.isEmpty {
             for i in smoothedDb.indices {
                 smoothedDb[i] = Self.floorDb
@@ -88,60 +109,46 @@ private final class ChannelSpectrumFFT {
 
     /// Real-time audio thread entry point (lock-free, zero allocations).
     func pushStereo(left: UnsafePointer<Float>, right: UnsafePointer<Float>, frameCount: UInt32) {
-        syseq_ringbuffer_write_mono_mix(ringBuffer, left, right, frameCount)
+        syseq_ringbuffer_write_stereo(ringBuffer, left, right, frameCount)
     }
 
-    /// UI/main-thread FFT evaluation at the requested log-spaced display frequencies.
-    func computeSpectrum(
-        sampleRate: Double,
-        frequenciesHz: [Double],
-        tiltDbPerOctave: Double
-    ) -> (magnitudesDb: [Double], hasSignal: Bool) {
-        guard !frequenciesHz.isEmpty, sampleRate > 1000 else {
-            return ([], false)
-        }
-
-        if smoothedDb.count != frequenciesHz.count {
-            smoothedDb = [Double](repeating: Self.floorDb, count: frequenciesHz.count)
-        }
-
-        let readCount = incomingScratch.withUnsafeMutableBufferPointer { buf in
-            Int(syseq_ringbuffer_read(ringBuffer, buf.baseAddress!, UInt32(buf.count)))
+    /// Drains newly buffered stereo samples into the sliding FFT windows.
+    /// Called back-to-back for Pre and Post before running FFTs so both curves stay aligned.
+    func drainRingBuffer(now: Double) {
+        let readCount = incomingScratchL.withUnsafeMutableBufferPointer { lBuf in
+            incomingScratchR.withUnsafeMutableBufferPointer { rBuf in
+                Int(syseq_ringbuffer_read_stereo(
+                    ringBuffer,
+                    lBuf.baseAddress!,
+                    rBuf.baseAddress!,
+                    UInt32(lBuf.count)
+                ))
+            }
         }
 
         if readCount > 0 {
-            if readCount >= fftSize {
-                let start = readCount - fftSize
-                slidingWindow.replaceSubrange(0..<fftSize, with: incomingScratch[start..<readCount])
-            } else {
-                let keepCount = fftSize - readCount
-                slidingWindow.withUnsafeMutableBufferPointer { buf in
-                    _ = memmove(buf.baseAddress!, buf.baseAddress! + readCount, keepCount * MemoryLayout<Float>.size)
-                }
-                slidingWindow.replaceSubrange(keepCount..<fftSize, with: incomingScratch[0..<readCount])
-            }
+            lastAudioTimestamp = now
+            hasReceivedAudio = true
+            appendToSlidingWindow(&slidingWindowL, incoming: incomingScratchL, readCount: readCount)
+            appendToSlidingWindow(&slidingWindowR, incoming: incomingScratchR, readCount: readCount)
         }
+    }
 
-        // Check quick energy so pure digital silence settles smoothly toward floorDb.
-        var rmsValue: Float = 0
-        vDSP_rmsqv(slidingWindow, 1, &rmsValue, vDSP_Length(fftSize))
-        let hasActiveAudio = rmsValue > 1e-6
-
-        if !hasActiveAudio {
-            var anyAboveFloor = false
-            for i in smoothedDb.indices {
-                smoothedDb[i] += releaseCoeff * (Self.floorDb - smoothedDb[i])
-                if smoothedDb[i] > Self.floorDb + 0.5 {
-                    anyAboveFloor = true
-                } else {
-                    smoothedDb[i] = Self.floorDb
-                }
+    private func appendToSlidingWindow(_ window: inout [Float], incoming: [Float], readCount: Int) {
+        if readCount >= fftSize {
+            let start = readCount - fftSize
+            window.replaceSubrange(0..<fftSize, with: incoming[start..<readCount])
+        } else {
+            let keepCount = fftSize - readCount
+            window.withUnsafeMutableBufferPointer { buf in
+                _ = memmove(buf.baseAddress!, buf.baseAddress! + readCount, keepCount * MemoryLayout<Float>.size)
             }
-            return (smoothedDb, anyAboveFloor)
+            window.replaceSubrange(keepCount..<fftSize, with: incoming[0..<readCount])
         }
+    }
 
-        // Apply Hann window -> pack split complex -> forward FFT -> squared magnitudes.
-        vDSP_vmul(slidingWindow, 1, hannWindow, 1, &windowedInput, 1, vDSP_Length(fftSize))
+    private func computeChannelMagSq(from signal: [Float], into outMagSq: inout [Float]) {
+        vDSP_vmul(signal, 1, hannWindow, 1, &windowedInput, 1, vDSP_Length(fftSize))
 
         var splitComplex = DSPSplitComplex(realp: realPart, imagp: imagPart)
         windowedInput.withUnsafeBufferPointer { inputPtr in
@@ -153,16 +160,78 @@ private final class ChannelSpectrumFFT {
         vDSP_fft_zrip(fftSetup, &splitComplex, 1, log2N, FFTDirection(FFT_FORWARD))
         // DC and Nyquist share bin 0 in packed format; zero imagp[0] before computing magnitudes.
         imagPart[0] = 0
-        vDSP_zvmags(&splitComplex, 1, &magnitudesSq, 1, vDSP_Length(halfSize))
+        vDSP_zvmags(&splitComplex, 1, &outMagSq, 1, vDSP_Length(halfSize))
+    }
 
-        // Normalization: 0 dBFS sine wave has magSq == (fftSize / 2)^2 after Hann + vDSP_fft_zrip.
+    /// UI/main-thread FFT evaluation at the requested log-spaced display frequencies.
+    func computeSpectrum(
+        sampleRate: Double,
+        frequenciesHz: [Double],
+        tiltDbPerOctave: Double,
+        now: Double
+    ) -> (magnitudesDb: [Double], hasSignal: Bool) {
+        guard !frequenciesHz.isEmpty, sampleRate > 1000 else {
+            return ([], false)
+        }
+
+        if smoothedDb.count != frequenciesHz.count {
+            smoothedDb = [Double](repeating: Self.floorDb, count: frequenciesHz.count)
+        }
+
+        let rawDt = lastEvalTimestamp > 0 ? max(0.0, now - lastEvalTimestamp) : nominalDt
+        lastEvalTimestamp = now
+        let effectiveDt = min(max(rawDt, nominalDt), 0.12)
+        let frameRatio = effectiveDt / nominalDt
+        let effAttack = 1.0 - pow(1.0 - attackCoeff, frameRatio)
+        let effRelease = 1.0 - pow(1.0 - releaseCoeff, frameRatio)
+
+        let isAudioStale = !hasReceivedAudio || ((now - lastAudioTimestamp) > staleAudioTimeoutSec)
+
+        var rmsL: Float = 0
+        var rmsR: Float = 0
+        if !isAudioStale {
+            vDSP_rmsqv(slidingWindowL, 1, &rmsL, vDSP_Length(fftSize))
+            vDSP_rmsqv(slidingWindowR, 1, &rmsR, vDSP_Length(fftSize))
+        }
+        let hasActiveAudio = !isAudioStale && ((rmsL.isFinite && rmsL > 1e-6) || (rmsR.isFinite && rmsR > 1e-6))
+
+        if !hasActiveAudio {
+            var anyAboveFloor = false
+            for i in smoothedDb.indices {
+                smoothedDb[i] += effRelease * (Self.floorDb - smoothedDb[i])
+                if smoothedDb[i] > Self.floorDb + 0.5 {
+                    anyAboveFloor = true
+                } else {
+                    smoothedDb[i] = Self.floorDb
+                }
+            }
+            if !anyAboveFloor && isAudioStale {
+                vDSP_vclr(&slidingWindowL, 1, vDSP_Length(fftSize))
+                vDSP_vclr(&slidingWindowR, 1, vDSP_Length(fftSize))
+            }
+            return (smoothedDb, anyAboveFloor)
+        }
+
+        // Compute stereo power spectrum: 0.5 * (|FFT(L)|^2 + |FFT(R)|^2).
+        computeChannelMagSq(from: slidingWindowL, into: &magnitudesSqL)
+        computeChannelMagSq(from: slidingWindowR, into: &magnitudesSqR)
+        vDSP_vadd(magnitudesSqL, 1, magnitudesSqR, 1, &magnitudesSq, 1, vDSP_Length(halfSize))
+        var halfScale: Float = 0.5
+        vDSP_vsmul(magnitudesSq, 1, &halfScale, &magnitudesSq, 1, vDSP_Length(halfSize))
+
+        // Normalization: 0 dBFS sine wave has magSq == (fftSize / 2)^2 after HANN_DENORM + vDSP_fft_zrip.
         let normFactor = Double(fftSize) * 0.5
         let invNormSq = 1.0 / (normFactor * normFactor)
         let binHz = sampleRate / Double(fftSize)
 
         var rawDisplayDb = [Double](repeating: Self.floorDb, count: frequenciesHz.count)
+        let nyquistHz = sampleRate * 0.5
         for i in frequenciesHz.indices {
             let f = frequenciesHz[i]
+            guard f < nyquistHz else {
+                rawDisplayDb[i] = Self.floorDb
+                continue
+            }
             let prevF = i > 0 ? frequenciesHz[i - 1] : f * 0.98
             let nextF = i + 1 < frequenciesHz.count ? frequenciesHz[i + 1] : f * 1.02
 
@@ -178,8 +247,8 @@ private final class ChannelSpectrumFFT {
                 let m1 = Double(magnitudesSq[idx0 + 1])
                 magSq = m0 + frac * (m1 - m0)
             } else {
-                let startBin = max(1, Int(floor(lowBin)))
-                let endBin = min(halfSize - 1, Int(ceil(highBin)))
+                let startBin = max(1, min(halfSize - 1, Int(floor(lowBin))))
+                let endBin = max(startBin, min(halfSize - 1, Int(ceil(highBin))))
                 var sumSq = 0.0
                 for b in startBin...endBin {
                     sumSq += Double(magnitudesSq[b])
@@ -201,7 +270,7 @@ private final class ChannelSpectrumFFT {
             let spatial = 0.25 * left + 0.50 * center + 0.25 * right
 
             let target = spatial
-            let coeff = target > smoothedDb[i] ? attackCoeff : releaseCoeff
+            let coeff = target > smoothedDb[i] ? effAttack : effRelease
             smoothedDb[i] += coeff * (target - smoothedDb[i])
         }
 
@@ -243,15 +312,22 @@ final class SpectrumAnalyzer: @unchecked Sendable {
 
     /// Main-thread evaluation returning matched Pre and Post curves in dBFS.
     func sampleAndCompute(sampleRate: Double, frequenciesHz: [Double]) -> SpectrumFrame {
+        let now = ProcessInfo.processInfo.systemUptime
+        // Drain both ring buffers back-to-back before running FFTs to minimize Pre/Post skew.
+        preFFT.drainRingBuffer(now: now)
+        postFFT.drainRingBuffer(now: now)
+
         let pre = preFFT.computeSpectrum(
             sampleRate: sampleRate,
             frequenciesHz: frequenciesHz,
-            tiltDbPerOctave: tiltDbPerOctave
+            tiltDbPerOctave: tiltDbPerOctave,
+            now: now
         )
         let post = postFFT.computeSpectrum(
             sampleRate: sampleRate,
             frequenciesHz: frequenciesHz,
-            tiltDbPerOctave: tiltDbPerOctave
+            tiltDbPerOctave: tiltDbPerOctave,
+            now: now
         )
         return SpectrumFrame(
             preDb: pre.magnitudesDb,

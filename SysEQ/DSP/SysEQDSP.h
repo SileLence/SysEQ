@@ -45,6 +45,8 @@ typedef struct {
     double q;
     SysEQSlope slope;
     SysEQChannelMode channel_mode;
+    /// Optional stable band identifier (0 = match by slot index for legacy C callers).
+    uint64_t band_id;
 } SysEQBandParams;
 
 typedef struct {
@@ -95,11 +97,25 @@ void syseq_engine_process_interleaved_stereo(
 );
 
 /// Computes the exact combined magnitude response in dB for a set of bands at the specified frequencies.
-/// Uses the exact same biquad design math as the audio processor.
+/// Uses the exact same filter design math as the audio processor.
 void syseq_compute_magnitude_response(
     const SysEQBandParams *bands,
     uint32_t band_count,
     SysEQGlobalParams global,
+    double sample_rate,
+    const double *frequencies_hz,
+    double *out_magnitudes_db,
+    uint32_t point_count
+);
+
+/// Computes the exact combined magnitude response in dB for a specific channel (Left, Right, or Stereo).
+/// When `channel` is SYSEQ_CHANNEL_LEFT or SYSEQ_CHANNEL_RIGHT, only bands targeting that channel
+/// (plus SYSEQ_CHANNEL_STEREO bands) are included.
+void syseq_compute_channel_magnitude_response(
+    const SysEQBandParams *bands,
+    uint32_t band_count,
+    SysEQGlobalParams global,
+    SysEQChannelMode channel,
     double sample_rate,
     const double *frequencies_hz,
     double *out_magnitudes_db,

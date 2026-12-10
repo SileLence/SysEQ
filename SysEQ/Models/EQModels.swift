@@ -22,8 +22,8 @@ enum EQFilterType: Int32, CaseIterable, Identifiable, Codable, Sendable {
         case .bell: "Bell"
         case .lowShelf: "Low Shelf"
         case .highShelf: "High Shelf"
-        case .lowCut: "High Pass"
-        case .highCut: "Low Pass"
+        case .lowCut: "Low Cut"
+        case .highCut: "High Cut"
         case .notch: "Notch"
         case .tiltShelf: "Tilt Shelf"
         }
@@ -34,10 +34,25 @@ enum EQFilterType: Int32, CaseIterable, Identifiable, Codable, Sendable {
         case .bell: "Bell"
         case .lowShelf: "Lo Shelf"
         case .highShelf: "Hi Shelf"
-        case .lowCut: "High Pass"
-        case .highCut: "Low Pass"
+        case .lowCut: "Low Cut"
+        case .highCut: "High Cut"
         case .notch: "Notch"
         case .tiltShelf: "Tilt"
+        }
+    }
+
+    static func defaultType(forFrequencyHz frequencyHz: Double) -> EQFilterType {
+        switch frequencyHz {
+        case ...30.0:
+            return .lowCut
+        case ...50.0:
+            return .lowShelf
+        case ...10_000.0:
+            return .bell
+        case ...20_000.0:
+            return .highShelf
+        default:
+            return .highCut
         }
     }
 
@@ -144,6 +159,17 @@ struct EQBand: Identifiable, Equatable, Codable, Sendable {
         self.channelMode = channelMode
     }
 
+    /// Stable non-zero 63-bit identifier derived from `UUID` so DSP tracks bands across array edits.
+    var dspBandID: UInt64 {
+        let u = id.uuid
+        let hi = UInt64(u.0) << 56 | UInt64(u.1) << 48 | UInt64(u.2) << 40 | UInt64(u.3) << 32
+               | UInt64(u.4) << 24 | UInt64(u.5) << 16 | UInt64(u.6) << 8  | UInt64(u.7)
+        let lo = UInt64(u.8) << 56 | UInt64(u.9) << 48 | UInt64(u.10) << 40 | UInt64(u.11) << 32
+               | UInt64(u.12) << 24 | UInt64(u.13) << 16 | UInt64(u.14) << 8  | UInt64(u.15)
+        let mixed = (hi ^ lo) & 0x7FFF_FFFF_FFFF_FFFF
+        return mixed == 0 ? 1 : mixed
+    }
+
     var cParams: SysEQBandParams {
         SysEQBandParams(
             enabled: enabled,
@@ -152,7 +178,8 @@ struct EQBand: Identifiable, Equatable, Codable, Sendable {
             gain_db: gainDb,
             q: q,
             slope: slope.cValue,
-            channel_mode: channelMode.cValue
+            channel_mode: channelMode.cValue,
+            band_id: dspBandID
         )
     }
 
@@ -280,7 +307,7 @@ struct PersistedAppState: Codable, Equatable, Sendable {
 enum EQConstraints {
     static let maxBands = Int(SYSEQ_MAX_BANDS)
     static let minFrequencyHz = 20.0
-    static let maxFrequencyHz = 20_000.0
+    static let maxFrequencyHz = 30_000.0
     static let minGainDb = -30.0
     static let maxGainDb = 30.0
     static let minPreampDb = -24.0

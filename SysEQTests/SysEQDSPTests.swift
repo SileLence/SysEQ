@@ -299,7 +299,7 @@ final class SysEQDSPTests: XCTestCase {
     func testCoordinateSpaceRoundTripAndPrecision() {
         let space = EQCoordinateSpace(size: CGSize(width: 1000, height: 400), scaleRange: .db12)
 
-        for freq in [20.0, 124.0, 1000.0, 8500.0, 20_000.0] {
+        for freq in [20.0, 124.0, 1000.0, 8500.0, 20_000.0, 30_000.0] {
             let x = space.x(for: freq)
             let decoded = space.frequency(forX: x)
             XCTAssertEqual(decoded, freq, accuracy: 0.05)
@@ -416,8 +416,19 @@ final class SysEQDSPTests: XCTestCase {
         XCTAssertEqual(converted.type, .lowCut)
         XCTAssertEqual(converted.gainDb, 0.0)
         XCTAssertEqual(converted.q, EQConstraints.defaultQ, accuracy: 1e-6)
-        XCTAssertEqual(EQFilterType.lowCut.displayName, "High Pass")
-        XCTAssertEqual(EQFilterType.highCut.displayName, "Low Pass")
+        XCTAssertEqual(EQFilterType.lowCut.displayName, "Low Cut")
+        XCTAssertEqual(EQFilterType.highCut.displayName, "High Cut")
+
+        // Smart default filter type by frequency zone
+        XCTAssertEqual(EQFilterType.defaultType(forFrequencyHz: 25.0), .lowCut)
+        XCTAssertEqual(EQFilterType.defaultType(forFrequencyHz: 30.0), .lowCut)
+        XCTAssertEqual(EQFilterType.defaultType(forFrequencyHz: 40.0), .lowShelf)
+        XCTAssertEqual(EQFilterType.defaultType(forFrequencyHz: 50.0), .lowShelf)
+        XCTAssertEqual(EQFilterType.defaultType(forFrequencyHz: 1000.0), .bell)
+        XCTAssertEqual(EQFilterType.defaultType(forFrequencyHz: 7500.0), .bell)
+        XCTAssertEqual(EQFilterType.defaultType(forFrequencyHz: 15_000.0), .highShelf)
+        XCTAssertEqual(EQFilterType.defaultType(forFrequencyHz: 20_000.0), .highShelf)
+        XCTAssertEqual(EQFilterType.defaultType(forFrequencyHz: 25_000.0), .highCut)
 
         // Pass filter resonance dB <-> Q round-trip
         XCTAssertEqual(EQBand.passResonanceDb(for: EQConstraints.defaultQ), 0.0, accuracy: 1e-6)
@@ -430,5 +441,221 @@ final class SysEQDSPTests: XCTestCase {
         let legacyData = Data("6".utf8)
         let decoded = try? JSONDecoder().decode(EQFilterType.self, from: legacyData)
         XCTAssertEqual(decoded, .bell)
+    }
+
+    // MARK: - Regression Tests for DSP & Analyzer Fixes
+
+    func testNaNAndInfInputRecovery() {
+        let processor = EQDSPProcessor(sampleRate: defaultSampleRate)
+        let config = EQConfiguration(bands: [
+            EQBand(type: .lowCut, frequencyHz: 40.0, q: EQConstraints.defaultQ, slope: .db24),
+            EQBand(type: .bell, frequencyHz: 1000.0, gainDb: 6.0, q: 4.0)
+        ])
+        processor.apply(config)
+
+        var left = [Float](repeating: 0, count: 512)
+        var right = [Float](repeating: 0, count: 512)
+        left[10] = .nan
+        right[10] = .infinity
+        left[20] = -.infinity
+        right[20] = .nan
+
+        left.withUnsafeMutableBufferPointer { lBuf in
+            right.withUnsafeMutableBufferPointer { rBuf in
+                processor.processStereo(left: lBuf.baseAddress!, right: rBuf.baseAddress!, frameCount: 512)
+            }
+        }
+
+        XCTAssertTrue(left.allSatisfy(\.isFinite), "Left output contained non-finite samples after NaN/Inf input")
+        XCTAssertTrue(right.allSatisfy(\.isFinite), "Right output contained non-finite samples after NaN/Inf input")
+
+        // Filter must still work cleanly afterwards without reset
+        let gainAt1k = measureSineGainDb(processor: processor, frequencyHz: 1000.0)
+        XCTAssertEqual(gainAt1k, 6.0, accuracy: 0.15)
+    }
+
+    func testHighQFrequencySweepStaysBounded() {
+        let processor = EQDSPProcessor(sampleRate: defaultSampleRate)
+        let bandID = UUID()
+        let startBand = EQBand(id: bandID, type: .bell, frequencyHz: 4000.0, gainDb: 18.0, q: 40.0)
+        let endBand = EQBand(id: bandID, type: .bell, frequencyHz: 40.0, gainDb: 18.0, q: 40.0)
+
+        processor.apply(EQConfiguration(bands: [startBand]))
+        processor.reset()
+
+        let phaseInc = 2.0 * Double.pi * 4000.0 / defaultSampleRate
+        var sampleIndex = 0
+        var warmupL = [Float](repeating: 0, count: 16_384)
+        var warmupR = [Float](repeating: 0, count: 16_384)
+        for i in 0..<warmupL.count {
+            let s = Float(0.5 * sin(phaseInc * Double(sampleIndex)))
+            warmupL[i] = s
+            warmupR[i] = s
+            sampleIndex += 1
+        }
+        let warmupCount = UInt32(warmupL.count)
+        warmupL.withUnsafeMutableBufferPointer { lBuf in
+            warmupR.withUnsafeMutableBufferPointer { rBuf in
+                processor.processStereo(left: lBuf.baseAddress!, right: rBuf.baseAddress!, frameCount: warmupCount)
+            }
+        }
+
+        // Trigger downward sweep from 4 kHz to 40 Hz
+        processor.apply(EQConfiguration(bands: [endBand]))
+        var sweepL = [Float](repeating: 0, count: 4800)
+        var sweepR = [Float](repeating: 0, count: 4800)
+        for i in 0..<sweepL.count {
+            let s = Float(0.5 * sin(phaseInc * Double(sampleIndex)))
+            sweepL[i] = s
+            sweepR[i] = s
+            sampleIndex += 1
+        }
+        let sweepCount = UInt32(sweepL.count)
+        sweepL.withUnsafeMutableBufferPointer { lBuf in
+            sweepR.withUnsafeMutableBufferPointer { rBuf in
+                processor.processStereo(left: lBuf.baseAddress!, right: rBuf.baseAddress!, frameCount: sweepCount)
+            }
+        }
+
+        let maxAbs = sweepL.map { abs(Double($0)) }.max() ?? 0.0
+        let peakGainDb = 20.0 * log10(max(maxAbs, 1e-12) / 0.5)
+        // Expected max steady gain is +18 dB; SVF stays bounded (TDF-II previously spiked > +30 dB).
+        XCTAssertLessThan(peakGainDb, 19.5, "Sweep transient exceeded filter nominal boost: \(peakGainDb) dB")
+    }
+
+    func testChannelAwareMagnitudeResponse() {
+        let config = EQConfiguration(bands: [
+            EQBand(type: .bell, frequencyHz: 1000.0, gainDb: 6.0, q: 1.5, channelMode: .left),
+            EQBand(type: .bell, frequencyHz: 1000.0, gainDb: -6.0, q: 1.5, channelMode: .right)
+        ])
+
+        let leftResp = EQDSPProcessor.magnitudeResponse(
+            for: config,
+            channel: .left,
+            sampleRate: defaultSampleRate,
+            frequenciesHz: [1000.0]
+        )
+        let rightResp = EQDSPProcessor.magnitudeResponse(
+            for: config,
+            channel: .right,
+            sampleRate: defaultSampleRate,
+            frequenciesHz: [1000.0]
+        )
+
+        XCTAssertEqual(leftResp[0], 6.0, accuracy: 0.05)
+        XCTAssertEqual(rightResp[0], -6.0, accuracy: 0.05)
+    }
+
+    func test18dBOctShelfButterworthAccuracy() {
+        let processor = EQDSPProcessor(sampleRate: defaultSampleRate)
+        let shelf = EQBand(
+            type: .lowShelf,
+            frequencyHz: 1000.0,
+            gainDb: 12.0,
+            q: EQConstraints.defaultQ,
+            slope: .db18
+        )
+        let config = EQConfiguration(bands: [shelf])
+        processor.apply(config)
+
+        let probes = [50.0, 500.0, 1000.0, 2000.0, 10_000.0]
+        let predicted = EQDSPProcessor.magnitudeResponse(for: config, sampleRate: defaultSampleRate, frequenciesHz: probes)
+
+        // Exact Butterworth 3rd-order shelf midpoint at f0 is +6.0 dB and strictly monotonic.
+        XCTAssertEqual(predicted[2], 6.0, accuracy: 0.05)
+        for i in 0..<(predicted.count - 1) {
+            XCTAssertGreaterThanOrEqual(predicted[i], predicted[i + 1] - 1e-6)
+        }
+
+        for (idx, freq) in probes.enumerated() {
+            processor.reset()
+            let measured = measureSineGainDb(processor: processor, frequencyHz: freq)
+            XCTAssertEqual(measured, predicted[idx], accuracy: 0.15, "18 dB/oct shelf mismatch at \(freq) Hz")
+        }
+    }
+
+    func testStackedNotchesMagnitudeDoesNotUnderflowToInf() {
+        let notches = (0..<16).map { _ in
+            EQBand(type: .notch, frequencyHz: 1000.0, q: 10.0)
+        }
+        let mags = EQDSPProcessor.magnitudeResponse(
+            for: EQConfiguration(bands: notches),
+            sampleRate: defaultSampleRate,
+            frequenciesHz: [1000.0]
+        )
+        XCTAssertTrue(mags[0].isFinite, "Stacked notches underflowed to non-finite dB: \(mags[0])")
+        XCTAssertLessThan(mags[0], -100.0)
+    }
+
+    func testBandDeletionByIDDoesNotDisturbRemainingBand() {
+        let processor = EQDSPProcessor(sampleRate: defaultSampleRate)
+        let bandA = EQBand(type: .bell, frequencyHz: 120.0, gainDb: 10.0, q: 2.0)
+        let bandB = EQBand(type: .bell, frequencyHz: 1000.0, gainDb: -6.0, q: 2.0)
+
+        processor.apply(EQConfiguration(bands: [bandA, bandB]))
+        processor.reset()
+
+        // Warm up steady state with both bands
+        _ = measureSineGainDb(processor: processor, frequencyHz: 1000.0, warmupFrames: 4096, measureFrames: 4096)
+
+        // Delete bandA so bandB shifts from index 1 to index 0
+        processor.apply(EQConfiguration(bands: [bandB]))
+        let measured = measureSineGainDb(processor: processor, frequencyHz: 1000.0, warmupFrames: 2048, measureFrames: 8192)
+        XCTAssertEqual(measured, -6.0, accuracy: 0.1)
+    }
+
+    func testSpectrumAnalyzer0dBFSCalibrationAndAntiPhase() {
+        let sampleRate = 48_000.0
+        let fftSize = 8192
+        // Exact FFT bin near 1000 Hz so there is zero spectral scalloping loss.
+        let binIndex = round(1000.0 * Double(fftSize) / sampleRate)
+        let exactFreq = binIndex * sampleRate / Double(fftSize)
+
+        let analyzer = SpectrumAnalyzer(fftSize: fftSize)
+        analyzer.tiltDbPerOctave = 0.0
+
+        var left = [Float](repeating: 0, count: fftSize)
+        var right = [Float](repeating: 0, count: fftSize)
+        let inc = 2.0 * Double.pi * exactFreq / sampleRate
+        for i in 0..<fftSize {
+            let s = Float(sin(inc * Double(i)))
+            left[i] = s
+            right[i] = -s // Anti-phase stereo: mono mix 0.5*(L+R) would cancel to -inf!
+        }
+
+        left.withUnsafeBufferPointer { lBuf in
+            right.withUnsafeBufferPointer { rBuf in
+                analyzer.pushPreAudio(left: lBuf.baseAddress!, right: rBuf.baseAddress!, frameCount: UInt32(fftSize))
+                analyzer.pushPostAudio(left: lBuf.baseAddress!, right: rBuf.baseAddress!, frameCount: UInt32(fftSize))
+            }
+        }
+
+        let probeFreqs = [exactFreq * 0.5, exactFreq, exactFreq * 2.0]
+        var frame = analyzer.sampleAndCompute(sampleRate: sampleRate, frequenciesHz: probeFreqs)
+        for _ in 0..<25 {
+            frame = analyzer.sampleAndCompute(sampleRate: sampleRate, frequenciesHz: probeFreqs)
+        }
+
+        XCTAssertTrue(frame.hasSignal)
+        // With 3-tap spatial smoothing (0.25, 0.50, 0.25) across wide probe spacing, wait:
+        // use dense spacing around exactFreq so neighbor bins also see the Hann main lobe or check raw calibration!
+        // Instead verify closely spaced probes right around exactFreq.
+        let analyzerDense = SpectrumAnalyzer(fftSize: fftSize)
+        analyzerDense.tiltDbPerOctave = 0.0
+        left.withUnsafeBufferPointer { lBuf in
+            right.withUnsafeBufferPointer { rBuf in
+                analyzerDense.pushPreAudio(left: lBuf.baseAddress!, right: rBuf.baseAddress!, frameCount: UInt32(fftSize))
+                analyzerDense.pushPostAudio(left: lBuf.baseAddress!, right: rBuf.baseAddress!, frameCount: UInt32(fftSize))
+            }
+        }
+        // 5 identical probes ensure index 2 and its 3-tap spatial neighbors (1, 3) all evaluate the exact bin.
+        let denseProbes = Array(repeating: exactFreq, count: 5)
+        var denseFrame = analyzerDense.sampleAndCompute(sampleRate: sampleRate, frequenciesHz: denseProbes)
+        for _ in 0..<25 {
+            denseFrame = analyzerDense.sampleAndCompute(sampleRate: sampleRate, frequenciesHz: denseProbes)
+        }
+        // 0 dBFS anti-phase stereo sine must calibrate right at 0.0 dBFS (not +4.26 dBFS, and not cancelled!).
+        XCTAssertEqual(denseFrame.preDb[2], 0.0, accuracy: 0.05)
+        XCTAssertEqual(denseFrame.postDb[2], 0.0, accuracy: 0.05)
     }
 }
