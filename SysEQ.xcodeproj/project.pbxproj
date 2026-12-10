@@ -69,6 +69,7 @@
 		A2000001000000000000001A /* ScrollWheelHandler.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScrollWheelHandler.swift; sourceTree = "<group>"; };
 		A2000001000000000000001B /* StatusBarController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StatusBarController.swift; sourceTree = "<group>"; };
 		A2000001000000000000001C /* QuickTooltip.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QuickTooltip.swift; sourceTree = "<group>"; };
+		A2000001000000000000001D /* README.md */ = {isa = PBXFileReference; lastKnownFileType = net.daringfireball.markdown; path = README.md; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -92,6 +93,7 @@
 		A40000010000000000000001 = {
 			isa = PBXGroup;
 			children = (
+				A2000001000000000000001D /* README.md */,
 				A40000010000000000000003 /* SysEQ */,
 				A40000010000000000000009 /* SysEQTests */,
 				A40000010000000000000002 /* Products */,

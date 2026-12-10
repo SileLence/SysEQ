@@ -36,10 +36,15 @@ final class StatusBarController: NSObject, NSMenuDelegate {
 
     private func updateIcon() {
         guard let button = statusItem?.button else { return }
-        let isMutedOrBypassed = store.isBypassed || !store.audioEngine.status.isRunning
-        let symbolName = isMutedOrBypassed ? "speaker.slash" : "slider.horizontal.3"
-        let image = NSImage(systemSymbolName: symbolName, accessibilityDescription: "SysEQ")
+        let isInactive = store.isBypassed || !store.audioEngine.status.isRunning
+        let assetName = isInactive ? "MenuBarEQInactive" : "MenuBarEQActive"
+        let image = NSImage(named: assetName)
+            ?? NSImage(
+                systemSymbolName: isInactive ? "speaker.slash" : "slider.horizontal.3",
+                accessibilityDescription: "SysEQ"
+            )
         image?.isTemplate = true
+        image?.accessibilityDescription = isInactive ? "SysEQ — Off" : "SysEQ — Active"
         button.image = image
     }
 
