@@ -2,10 +2,22 @@ import AppKit
 import SwiftUI
 
 struct ContentView: View {
+    private enum PresetSheetMode: Identifiable {
+        case saveAs
+        case rename(UUID)
+
+        var id: String {
+            switch self {
+            case .saveAs: "saveAs"
+            case .rename(let id): "rename-\(id.uuidString)"
+            }
+        }
+    }
+
     @ObservedObject var store: EQStore
 
-    @State private var showingSavePresetSheet = false
-    @State private var newPresetName = ""
+    @State private var presetSheetMode: PresetSheetMode?
+    @State private var presetNameDraft = ""
     @State private var showingSettingsPopover = false
 
     var body: some View {
@@ -18,8 +30,8 @@ struct ContentView: View {
         .padding(16)
         .background(Color(red: 0.055, green: 0.06, blue: 0.08))
         .preferredColorScheme(.dark)
-        .sheet(isPresented: $showingSavePresetSheet) {
-            savePresetSheet
+        .sheet(item: $presetSheetMode) { mode in
+            presetNameSheet(for: mode)
         }
     }
 
@@ -70,7 +82,7 @@ struct ContentView: View {
                     Button {
                         store.applyPreset(preset)
                     } label: {
-                        if store.activePresetName == preset.name {
+                        if store.activePresetID == preset.id {
                             Label(preset.name, systemImage: "checkmark")
                         } else {
                             Text(preset.name)
@@ -80,14 +92,25 @@ struct ContentView: View {
 
                 Divider()
 
-                Button("Save Current as Preset…") {
-                    newPresetName = store.activePresetName ?? ""
-                    showingSavePresetSheet = true
+                if let activePreset = store.activePreset {
+                    Button("Save \"\(activePreset.name)\"") {
+                        store.saveActivePreset()
+                    }
+                    .disabled(!store.isActivePresetModified)
                 }
 
-                if let activeName = store.activePresetName,
-                   let activePreset = store.presets.first(where: { $0.name == activeName }) {
-                    Button("Delete \"\(activeName)\"", role: .destructive) {
+                Button("Save As…") {
+                    presetNameDraft = ""
+                    presetSheetMode = .saveAs
+                }
+
+                if let activePreset = store.activePreset {
+                    Button("Rename \"\(activePreset.name)\"…") {
+                        presetNameDraft = activePreset.name
+                        presetSheetMode = .rename(activePreset.id)
+                    }
+
+                    Button("Delete \"\(activePreset.name)\"", role: .destructive) {
                         store.deletePreset(id: activePreset.id)
                     }
                 }
@@ -109,7 +132,25 @@ struct ContentView: View {
             .padding(.horizontal, 9)
             .padding(.vertical, 5)
             .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 7))
-            .quickTooltip("EQ Presets")
+            .overlay(
+                RoundedRectangle(cornerRadius: 7)
+                    .strokeBorder(
+                        store.isActivePresetModified
+                            ? Color(red: 1.0, green: 0.80, blue: 0.34).opacity(0.45)
+                            : Color.clear,
+                        lineWidth: 1
+                    )
+            )
+            .overlay(alignment: .topTrailing) {
+                if store.isActivePresetModified {
+                    Circle()
+                        .fill(Color(red: 1.0, green: 0.80, blue: 0.34))
+                        .frame(width: 6, height: 6)
+                        .offset(x: 2, y: -2)
+                        .allowsHitTesting(false)
+                }
+            }
+            .quickTooltip(store.isActivePresetModified ? "EQ Presets (unsaved changes)" : "EQ Presets")
 
             // Output Device Picker
             Picker("Output", selection: Binding(
@@ -284,39 +325,75 @@ struct ContentView: View {
         .frame(width: 270)
     }
 
-    private var savePresetSheet: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text("Save EQ Preset")
+    private func presetNameSheet(for mode: PresetSheetMode) -> some View {
+        let trimmed = presetNameDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isDuplicateRename: Bool = {
+            guard case .rename(let targetID) = mode, !trimmed.isEmpty else { return false }
+            return store.presets.contains {
+                $0.id != targetID && $0.name.caseInsensitiveCompare(trimmed) == .orderedSame
+            }
+        }()
+        let title: String
+        let placeholder: String
+        let confirmTitle: String
+        switch mode {
+        case .saveAs:
+            title = "Save Preset As"
+            placeholder = "Preset name (e.g. Studio Monitors)"
+            confirmTitle = "Save"
+        case .rename:
+            title = "Rename Preset"
+            placeholder = "New preset name"
+            confirmTitle = "Rename"
+        }
+
+        return VStack(alignment: .leading, spacing: 14) {
+            Text(title)
                 .font(.headline)
 
-            TextField("Preset name (e.g. Studio Monitors)", text: $newPresetName)
+            TextField(placeholder, text: $presetNameDraft)
                 .textFieldStyle(.roundedBorder)
                 .onSubmit {
-                    commitSavePreset()
+                    if !trimmed.isEmpty && !isDuplicateRename {
+                        commitPresetSheet(mode: mode)
+                    }
                 }
+
+            if isDuplicateRename {
+                Text("A preset with this name already exists.")
+                    .font(.caption)
+                    .foregroundStyle(.red)
+            }
 
             HStack {
                 Spacer()
                 Button("Cancel") {
-                    showingSavePresetSheet = false
+                    presetSheetMode = nil
                 }
+                .keyboardShortcut(.cancelAction)
 
-                Button("Save") {
-                    commitSavePreset()
+                Button(confirmTitle) {
+                    commitPresetSheet(mode: mode)
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(newPresetName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .disabled(trimmed.isEmpty || isDuplicateRename)
+                .keyboardShortcut(.defaultAction)
             }
         }
         .padding(20)
         .frame(width: 340)
     }
 
-    private func commitSavePreset() {
-        let trimmed = newPresetName.trimmingCharacters(in: .whitespacesAndNewlines)
+    private func commitPresetSheet(mode: PresetSheetMode) {
+        let trimmed = presetNameDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        store.saveCurrentAsPreset(name: trimmed)
-        showingSavePresetSheet = false
+        switch mode {
+        case .saveAs:
+            store.saveCurrentAsPreset(name: trimmed)
+        case .rename(let id):
+            store.renamePreset(id: id, newName: trimmed)
+        }
+        presetSheetMode = nil
     }
 
     private var shouldPreventStatusTruncation: Bool {

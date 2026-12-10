@@ -105,7 +105,6 @@ struct EQCoordinateSpace: Sendable {
     }
 
     static let gridFrequenciesHz: [(hz: Double, label: String?)] = [
-        (20, "20"),
         (30, "30"),
         (40, nil),
         (50, "50"),
@@ -131,9 +130,7 @@ struct EQCoordinateSpace: Sendable {
         (7000, nil),
         (8000, nil),
         (9000, nil),
-        (10000, "10k"),
-        (20000, "20k"),
-        (30000, "30k")
+        (10000, "10k")
     ]
 }
 

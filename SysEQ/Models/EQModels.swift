@@ -45,11 +45,11 @@ enum EQFilterType: Int32, CaseIterable, Identifiable, Codable, Sendable {
         switch frequencyHz {
         case ...30.0:
             return .lowCut
-        case ...50.0:
+        case ...60.0:
             return .lowShelf
-        case ...10_000.0:
+        case ...7_000.0:
             return .bell
-        case ...20_000.0:
+        case ...14_000.0:
             return .highShelf
         default:
             return .highCut
@@ -341,7 +341,7 @@ struct PersistedAppState: Codable, Equatable, Sendable {
 enum EQConstraints {
     static let maxBands = Int(SYSEQ_MAX_BANDS)
     static let minFrequencyHz = 20.0
-    static let maxFrequencyHz = 30_000.0
+    static let maxFrequencyHz = 20_000.0
     static let minGainDb = -30.0
     static let maxGainDb = 30.0
     static let minPreampDb = -24.0

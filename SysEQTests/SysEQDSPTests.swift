@@ -299,7 +299,7 @@ final class SysEQDSPTests: XCTestCase {
     func testCoordinateSpaceRoundTripAndPrecision() {
         let space = EQCoordinateSpace(size: CGSize(width: 1000, height: 400), scaleRange: .db12)
 
-        for freq in [20.0, 124.0, 1000.0, 8500.0, 20_000.0, 30_000.0] {
+        for freq in [20.0, 124.0, 1000.0, 8500.0, 20_000.0] {
             let x = space.x(for: freq)
             let decoded = space.frequency(forX: x)
             XCTAssertEqual(decoded, freq, accuracy: 0.05)
@@ -422,16 +422,17 @@ final class SysEQDSPTests: XCTestCase {
         XCTAssertEqual(EQFilterType.lowCut.displayName, "Low Cut")
         XCTAssertEqual(EQFilterType.highCut.displayName, "High Cut")
 
-        // Smart default filter type by frequency zone
+        // Smart default filter type by frequency zone (20 Hz - 20 kHz symmetric layout)
         XCTAssertEqual(EQFilterType.defaultType(forFrequencyHz: 25.0), .lowCut)
         XCTAssertEqual(EQFilterType.defaultType(forFrequencyHz: 30.0), .lowCut)
-        XCTAssertEqual(EQFilterType.defaultType(forFrequencyHz: 40.0), .lowShelf)
-        XCTAssertEqual(EQFilterType.defaultType(forFrequencyHz: 50.0), .lowShelf)
+        XCTAssertEqual(EQFilterType.defaultType(forFrequencyHz: 45.0), .lowShelf)
+        XCTAssertEqual(EQFilterType.defaultType(forFrequencyHz: 60.0), .lowShelf)
         XCTAssertEqual(EQFilterType.defaultType(forFrequencyHz: 1000.0), .bell)
-        XCTAssertEqual(EQFilterType.defaultType(forFrequencyHz: 7500.0), .bell)
-        XCTAssertEqual(EQFilterType.defaultType(forFrequencyHz: 15_000.0), .highShelf)
-        XCTAssertEqual(EQFilterType.defaultType(forFrequencyHz: 20_000.0), .highShelf)
-        XCTAssertEqual(EQFilterType.defaultType(forFrequencyHz: 25_000.0), .highCut)
+        XCTAssertEqual(EQFilterType.defaultType(forFrequencyHz: 7000.0), .bell)
+        XCTAssertEqual(EQFilterType.defaultType(forFrequencyHz: 10_000.0), .highShelf)
+        XCTAssertEqual(EQFilterType.defaultType(forFrequencyHz: 14_000.0), .highShelf)
+        XCTAssertEqual(EQFilterType.defaultType(forFrequencyHz: 15_000.0), .highCut)
+        XCTAssertEqual(EQFilterType.defaultType(forFrequencyHz: 20_000.0), .highCut)
 
         // Pass filter resonance dB <-> Q round-trip
         XCTAssertEqual(EQBand.passResonanceDb(for: EQConstraints.defaultQ), 0.0, accuracy: 1e-6)

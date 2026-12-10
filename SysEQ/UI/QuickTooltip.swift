@@ -2,6 +2,7 @@ import AppKit
 import SwiftUI
 
 /// Lightweight floating tooltip panel with a configurable hover delay (default 0.3s).
+/// Cancels immediately on any mouse click, key press, scroll, or menu tracking.
 @MainActor
 final class QuickTooltipController {
     static let shared = QuickTooltipController()
@@ -9,13 +10,101 @@ final class QuickTooltipController {
     private var panel: NSPanel?
     private var hostingView: NSHostingView<TooltipBubbleView>?
     private var activeToken: UUID?
+    private var pendingToken: UUID?
+    private var pendingTask: Task<Void, Never>?
     private var interactionMonitor: Any?
+    private var isMenuTracking = false
+    private var menuBeginObserver: NSObjectProtocol?
+    private var menuEndObserver: NSObjectProtocol?
 
-    private init() {}
+    private init() {
+        menuBeginObserver = NotificationCenter.default.addObserver(
+            forName: NSMenu.didBeginTrackingNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.isMenuTracking = true
+                self?.hideAll()
+            }
+        }
 
-    func show(token: UUID, text: String, anchorRect: NSRect) {
-        guard !text.isEmpty else { return }
+        menuEndObserver = NotificationCenter.default.addObserver(
+            forName: NSMenu.didEndTrackingNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.isMenuTracking = false
+            }
+        }
+    }
 
+    func scheduleShow(
+        token: UUID,
+        text: String,
+        delay: Duration,
+        anchorViewProvider: @escaping @MainActor () -> NSView?
+    ) {
+        hideAll()
+        guard !text.isEmpty, !isMenuTracking, NSEvent.pressedMouseButtons == 0 else { return }
+
+        pendingToken = token
+        installInteractionMonitorIfNeeded()
+
+        pendingTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: delay)
+            guard let self, !Task.isCancelled, self.pendingToken == token else { return }
+            guard !self.isMenuTracking, NSEvent.pressedMouseButtons == 0 else {
+                self.hideAll()
+                return
+            }
+            guard let view = anchorViewProvider(),
+                  let window = view.window,
+                  window.isVisible,
+                  window.isKeyWindow,
+                  window.attachedSheet == nil else {
+                self.hideAll()
+                return
+            }
+
+            let rectInWindow = view.convert(view.bounds, to: nil)
+            let rectInScreen = window.convertToScreen(rectInWindow)
+            guard rectInScreen.insetBy(dx: -2, dy: -2).contains(NSEvent.mouseLocation) else {
+                self.hideAll()
+                return
+            }
+
+            self.pendingToken = nil
+            self.pendingTask = nil
+            self.showNow(token: token, text: text, anchorRect: rectInScreen)
+        }
+    }
+
+    func cancelOrHide(token: UUID) {
+        if pendingToken == token {
+            pendingTask?.cancel()
+            pendingTask = nil
+            pendingToken = nil
+            if activeToken == nil {
+                removeInteractionMonitor()
+            }
+        }
+        if activeToken == token {
+            hideAll()
+        }
+    }
+
+    func hideAll() {
+        pendingTask?.cancel()
+        pendingTask = nil
+        pendingToken = nil
+        activeToken = nil
+        panel?.orderOut(nil)
+        removeInteractionMonitor()
+    }
+
+    private func showNow(token: UUID, text: String, anchorRect: NSRect) {
         let panel = ensurePanel()
         activeToken = token
 
@@ -37,17 +126,6 @@ final class QuickTooltipController {
         installInteractionMonitorIfNeeded()
     }
 
-    func hide(token: UUID) {
-        guard activeToken == token else { return }
-        hideAll()
-    }
-
-    func hideAll() {
-        activeToken = nil
-        panel?.orderOut(nil)
-        removeInteractionMonitor()
-    }
-
     private func ensurePanel() -> NSPanel {
         if let panel {
             return panel
@@ -63,7 +141,7 @@ final class QuickTooltipController {
         panel.backgroundColor = .clear
         panel.hasShadow = true
         panel.ignoresMouseEvents = true
-        panel.level = .popUpMenu
+        panel.level = NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue + 1)
         panel.hidesOnDeactivate = true
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
         self.panel = panel
@@ -157,41 +235,26 @@ private struct QuickTooltipModifier: ViewModifier {
 
     @State private var token = UUID()
     @State private var anchorBox = AnchorBox()
-    @State private var isHovered = false
-    @State private var showTask: Task<Void, Never>?
 
     func body(content: Content) -> some View {
         content
             .background(QuickTooltipAnchorRepresentable(anchorBox: anchorBox))
             .onHover { hovering in
-                isHovered = hovering
-                showTask?.cancel()
-                showTask = nil
-
                 if hovering {
                     let currentToken = token
-                    let currentText = text
-                    showTask = Task { @MainActor in
-                        try? await Task.sleep(for: delay)
-                        guard !Task.isCancelled, isHovered else { return }
-                        guard let view = anchorBox.view, let window = view.window, window.isVisible else { return }
-                        let rectInWindow = view.convert(view.bounds, to: nil)
-                        let rectInScreen = window.convertToScreen(rectInWindow)
-                        QuickTooltipController.shared.show(
-                            token: currentToken,
-                            text: currentText,
-                            anchorRect: rectInScreen
-                        )
-                    }
+                    let box = anchorBox
+                    QuickTooltipController.shared.scheduleShow(
+                        token: currentToken,
+                        text: text,
+                        delay: delay,
+                        anchorViewProvider: { box.view }
+                    )
                 } else {
-                    QuickTooltipController.shared.hide(token: token)
+                    QuickTooltipController.shared.cancelOrHide(token: token)
                 }
             }
             .onDisappear {
-                isHovered = false
-                showTask?.cancel()
-                showTask = nil
-                QuickTooltipController.shared.hide(token: token)
+                QuickTooltipController.shared.cancelOrHide(token: token)
             }
     }
 }

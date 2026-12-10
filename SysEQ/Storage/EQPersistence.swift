@@ -40,7 +40,18 @@ final class EQPersistence: @unchecked Sendable {
     }
 
     func loadPresets() -> [EQPreset] {
-        load([EQPreset].self, from: presetsURL) ?? Self.builtInStarterPresets
+        guard let loaded = load([EQPreset].self, from: presetsURL) else {
+            return Self.builtInStarterPresets
+        }
+        let filtered = loaded.filter { preset in
+            !(preset.name.caseInsensitiveCompare("Flat") == .orderedSame
+              && preset.configuration.bands.isEmpty
+              && abs(preset.configuration.preampDb) < 1e-6)
+        }
+        if filtered.count != loaded.count {
+            savePresets(filtered)
+        }
+        return filtered
     }
 
     func savePresets(_ presets: [EQPreset]) {
@@ -66,10 +77,6 @@ final class EQPersistence: @unchecked Sendable {
                     isBypassed: false,
                     preampDb: 0.0
                 )
-            ),
-            EQPreset(
-                name: "Flat",
-                configuration: EQConfiguration(bands: [], isBypassed: false, preampDb: 0.0)
             )
         ]
     }

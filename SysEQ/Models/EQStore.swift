@@ -30,7 +30,7 @@ final class EQStore: ObservableObject {
         }
     }
     @Published private(set) var presets: [EQPreset]
-    @Published private(set) var activePresetName: String?
+    @Published private(set) var activePresetID: UUID?
 
     let audioEngine: SystemAudioEngine
     let launchAtLogin: LaunchAtLoginManager
@@ -67,7 +67,10 @@ final class EQStore: ObservableObject {
         self.analyzerEnabled = savedState?.analyzerEnabled ?? true
         self.isAlwaysOnTop = savedState?.isAlwaysOnTop ?? false
         self.selectedBandIDs = initialConfig.bands.first.map { [$0.id] } ?? []
-        self.activePresetName = loadedPresets.first(where: { $0.configuration == initialConfig })?.name
+        self.activePresetID = loadedPresets.first(where: {
+            $0.configuration.bands == initialConfig.bands &&
+            abs($0.configuration.preampDb - initialConfig.preampDb) < 1e-6
+        })?.id
 
         engine.spectrumAnalyzer.setEnabled(self.analyzerEnabled)
         WindowCoordinator.shared.setAlwaysOnTop(self.isAlwaysOnTop)
@@ -181,7 +184,6 @@ final class EQStore: ObservableObject {
         )
         configuration.bands.append(band)
         selectedBandID = band.id
-        activePresetName = nil
         return band
     }
 
@@ -193,7 +195,6 @@ final class EQStore: ObservableObject {
             .clamped(to: EQConstraints.minGainDb...EQConstraints.maxGainDb)
         normalized.q = normalized.q.clamped(to: EQConstraints.minQ...EQConstraints.maxQ)
         configuration.bands[index] = normalized
-        activePresetName = nil
     }
 
     func setPreampDb(_ db: Double) {
@@ -201,13 +202,11 @@ final class EQStore: ObservableObject {
             .clamped(to: EQConstraints.minPreampDb...EQConstraints.maxPreampDb)
         guard configuration.preampDb != clamped else { return }
         configuration.preampDb = clamped
-        activePresetName = nil
     }
 
     func toggleBandEnabled(id: UUID) {
         guard let index = configuration.bands.firstIndex(where: { $0.id == id }) else { return }
         configuration.bands[index].enabled.toggle()
-        activePresetName = nil
     }
 
     func removeBand(id: UUID) {
@@ -221,14 +220,12 @@ final class EQStore: ObservableObject {
                 selectedBandIDs = [fallback]
             }
         }
-        activePresetName = nil
     }
 
     func removeBands(ids: Set<UUID>) {
         guard !ids.isEmpty else { return }
         configuration.bands.removeAll { ids.contains($0.id) }
         selectedBandIDs.subtract(ids)
-        activePresetName = nil
     }
 
     func removeSelectedBands() {
@@ -251,42 +248,87 @@ final class EQStore: ObservableObject {
         }
         if changed {
             configuration.bands = updated
-            activePresetName = nil
         }
     }
 
     func resetToFlat() {
         configuration = EQConfiguration(bands: [], isBypassed: false, preampDb: 0.0)
         selectedBandID = nil
-        activePresetName = "Flat"
+        activePresetID = nil
     }
 
     // MARK: - Presets
 
+    var activePreset: EQPreset? {
+        guard let activePresetID else { return nil }
+        return presets.first { $0.id == activePresetID }
+    }
+
+    var activePresetName: String? {
+        activePreset?.name
+    }
+
+    var isActivePresetModified: Bool {
+        guard let activePreset else { return false }
+        return activePreset.configuration.bands != configuration.bands
+            || abs(activePreset.configuration.preampDb - configuration.preampDb) > 1e-6
+    }
+
     func applyPreset(_ preset: EQPreset) {
         configuration = preset.configuration
         selectedBandID = configuration.bands.first?.id
-        activePresetName = preset.name
+        activePresetID = preset.id
+    }
+
+    func saveActivePreset() {
+        guard let activePresetID,
+              let index = presets.firstIndex(where: { $0.id == activePresetID }) else { return }
+        presets[index].configuration = EQConfiguration(
+            bands: configuration.bands,
+            isBypassed: false,
+            preampDb: configuration.preampDb
+        )
+        persistence.savePresets(presets)
     }
 
     func saveCurrentAsPreset(name: String) {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
 
+        let savedConfig = EQConfiguration(
+            bands: configuration.bands,
+            isBypassed: false,
+            preampDb: configuration.preampDb
+        )
+
         if let existingIndex = presets.firstIndex(where: { $0.name.caseInsensitiveCompare(trimmed) == .orderedSame }) {
-            presets[existingIndex].configuration = configuration
+            presets[existingIndex].configuration = savedConfig
             presets[existingIndex].name = trimmed
+            activePresetID = presets[existingIndex].id
         } else {
-            presets.append(EQPreset(name: trimmed, configuration: configuration))
+            let newPreset = EQPreset(name: trimmed, configuration: savedConfig)
+            presets.append(newPreset)
+            activePresetID = newPreset.id
         }
-        activePresetName = trimmed
+        persistence.savePresets(presets)
+    }
+
+    func renamePreset(id: UUID, newName: String) {
+        let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let index = presets.firstIndex(where: { $0.id == id }) else { return }
+        let duplicateExists = presets.enumerated().contains { idx, preset in
+            idx != index && preset.name.caseInsensitiveCompare(trimmed) == .orderedSame
+        }
+        guard !duplicateExists else { return }
+
+        presets[index].name = trimmed
         persistence.savePresets(presets)
     }
 
     func deletePreset(id: UUID) {
-        if let deleted = presets.first(where: { $0.id == id }),
-           activePresetName == deleted.name {
-            activePresetName = nil
+        if activePresetID == id {
+            activePresetID = nil
         }
         presets.removeAll { $0.id == id }
         persistence.savePresets(presets)
