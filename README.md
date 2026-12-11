@@ -6,6 +6,8 @@ A native macOS system-wide parametric equalizer living in your menu bar, powered
 ![Swift](https://img.shields.io/badge/Swift-5-orange)
 ![C DSP](https://img.shields.io/badge/DSP-64--bit%20C-lightgrey)
 
+![SysEQ Main Window](docs/gui.png)
+
 ## Features
 
 - **System-Wide Audio Equalization** — Captures global macOS audio output via Core Audio Process Taps (`AudioHardwareCreateProcessTap`) and routes it through a private Aggregate Device with drift compensation—no virtual audio drivers (like BlackHole or Soundflower) required.
